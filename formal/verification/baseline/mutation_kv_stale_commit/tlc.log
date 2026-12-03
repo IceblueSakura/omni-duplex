@@ -1,0 +1,159 @@
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 0 and seed 1 with 1 worker on 9 cores with 683MB heap and 64MB offheap memory [pid: 440] (Linux 6.18.64 amd64, Debian 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /tmp/omni-tla-etogocg4/KvInterleave.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Parsing file /tmp/FiniteSets.tla
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module KvInterleave
+Starting... (2026-12-02 20:02:51)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-02 20:02:51.
+Error: Invariant NoStaleJobCommit is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ forgotten = {}
+/\ nextEvent = 1
+/\ interruptCount = 0
+/\ recovery = "Ready"
+/\ acceptedInputs = <<>>
+/\ job = [revision |-> 0, active |-> FALSE, event |-> 0]
+/\ applied = {}
+/\ scenario = "Open"
+/\ lastCompletion = [ outcome |-> "None",
+  jobRevision |-> 0,
+  observedRevision |-> 0,
+  observedRecovery |-> "Ready" ]
+/\ acknowledgedOutputs = {}
+/\ eventKind = <<"Unused", "Unused", "Unused", "Unused">>
+/\ cancelledOutputs = {}
+/\ ledger = <<>>
+/\ revision = 0
+/\ kv = <<0>>
+
+State 2: <AcceptInput line 90, col 5 to line 98, col 35 of module KvInterleave>
+/\ forgotten = {}
+/\ nextEvent = 2
+/\ interruptCount = 0
+/\ recovery = "Ready"
+/\ acceptedInputs = <<1>>
+/\ job = [revision |-> 0, active |-> FALSE, event |-> 0]
+/\ applied = {}
+/\ scenario = "Open"
+/\ lastCompletion = [ outcome |-> "None",
+  jobRevision |-> 0,
+  observedRevision |-> 0,
+  observedRecovery |-> "Ready" ]
+/\ acknowledgedOutputs = {}
+/\ eventKind = <<"Input", "Unused", "Unused", "Unused">>
+/\ cancelledOutputs = {}
+/\ ledger = <<1>>
+/\ revision = 0
+/\ kv = <<0>>
+
+State 3: <ProposeOutput line 105, col 5 to line 113, col 56 of module KvInterleave>
+/\ forgotten = {}
+/\ nextEvent = 3
+/\ interruptCount = 0
+/\ recovery = "Ready"
+/\ acceptedInputs = <<1>>
+/\ job = [revision |-> 0, active |-> FALSE, event |-> 0]
+/\ applied = {}
+/\ scenario = "Open"
+/\ lastCompletion = [ outcome |-> "None",
+  jobRevision |-> 0,
+  observedRevision |-> 0,
+  observedRecovery |-> "Ready" ]
+/\ acknowledgedOutputs = {}
+/\ eventKind = <<"Input", "Output", "Unused", "Unused">>
+/\ cancelledOutputs = {}
+/\ ledger = <<1, 2>>
+/\ revision = 0
+/\ kv = <<0>>
+
+State 4: <SubmitNext line 116, col 5 to line 125, col 35 of module KvInterleave>
+/\ forgotten = {}
+/\ nextEvent = 3
+/\ interruptCount = 0
+/\ recovery = "Ready"
+/\ acceptedInputs = <<1>>
+/\ job = [revision |-> 0, active |-> TRUE, event |-> 1]
+/\ applied = {}
+/\ scenario = "Open"
+/\ lastCompletion = [ outcome |-> "None",
+  jobRevision |-> 0,
+  observedRevision |-> 0,
+  observedRecovery |-> "Ready" ]
+/\ acknowledgedOutputs = {}
+/\ eventKind = <<"Input", "Output", "Unused", "Unused">>
+/\ cancelledOutputs = {}
+/\ ledger = <<1, 2>>
+/\ revision = 0
+/\ kv = <<0>>
+
+State 5: <Interrupt line 157, col 5 to line 169, col 76 of module KvInterleave>
+/\ forgotten = {}
+/\ nextEvent = 3
+/\ interruptCount = 1
+/\ recovery = "Recovering"
+/\ acceptedInputs = <<1>>
+/\ job = [revision |-> 0, active |-> TRUE, event |-> 1]
+/\ applied = {}
+/\ scenario = "Open"
+/\ lastCompletion = [ outcome |-> "None",
+  jobRevision |-> 0,
+  observedRevision |-> 0,
+  observedRecovery |-> "Ready" ]
+/\ acknowledgedOutputs = {}
+/\ eventKind = <<"Input", "Output", "Unused", "Unused">>
+/\ cancelledOutputs = {2}
+/\ ledger = <<1>>
+/\ revision = 1
+/\ kv = <<0>>
+
+State 6: <Replay line 190, col 5 to line 196, col 66 of module KvInterleave>
+/\ forgotten = {}
+/\ nextEvent = 3
+/\ interruptCount = 1
+/\ recovery = "Ready"
+/\ acceptedInputs = <<1>>
+/\ job = [revision |-> 0, active |-> TRUE, event |-> 1]
+/\ applied = {}
+/\ scenario = "Open"
+/\ lastCompletion = [ outcome |-> "None",
+  jobRevision |-> 0,
+  observedRevision |-> 0,
+  observedRecovery |-> "Ready" ]
+/\ acknowledgedOutputs = {}
+/\ eventKind = <<"Input", "Output", "Unused", "Unused">>
+/\ cancelledOutputs = {2}
+/\ ledger = <<1>>
+/\ revision = 1
+/\ kv = <<0>>
+
+State 7: <FinishJob line 128, col 5 to line 143, col 56 of module KvInterleave>
+/\ forgotten = {}
+/\ nextEvent = 3
+/\ interruptCount = 1
+/\ recovery = "Ready"
+/\ acceptedInputs = <<1>>
+/\ job = [revision |-> 0, active |-> FALSE, event |-> 1]
+/\ applied = {1}
+/\ scenario = "Open"
+/\ lastCompletion = [ outcome |-> "Committed",
+  jobRevision |-> 0,
+  observedRevision |-> 1,
+  observedRecovery |-> "Ready" ]
+/\ acknowledgedOutputs = {}
+/\ eventKind = <<"Input", "Output", "Unused", "Unused">>
+/\ cancelledOutputs = {2}
+/\ ledger = <<1>>
+/\ revision = 1
+/\ kv = <<0, 1>>
+
+441 states generated, 311 distinct states found, 158 states left on queue.
+The depth of the complete state graph search is 7.
+The average outdegree of the complete state graph is 2 (minimum is 0, the maximum 5 and the 95th percentile is 5).
+Finished in 00s at (2026-12-02 20:02:51)

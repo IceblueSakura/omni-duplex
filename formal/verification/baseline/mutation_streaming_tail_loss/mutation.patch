@@ -1,0 +1,16 @@
+--- original/StreamingBoundaries.tla
++++ mutated/StreamingBoundaries.tla
+@@ -230,11 +230,11 @@
+     /\ Len(buffer) <= WindowSize
+     /\ Len(pcmQ) < PcmCap
+     /\ windows' = [windows EXCEPT ![turn] =
+-           Append(@, [tokens |-> buffer, final |-> TRUE])]
++           Append(@, [tokens |-> Slice(buffer, 1, Len(buffer) - 1), final |-> TRUE])]
+     /\ pcmQ' = Append(pcmQ,
+            [turn |-> turn, epoch |-> turnEpoch[turn],
+             number |-> Len(windows[turn]) + 1,
+-            tokens |-> buffer, final |-> TRUE])
++            tokens |-> Slice(buffer, 1, Len(buffer) - 1), final |-> TRUE])
+     /\ buffer' = <<>>
+     /\ turnState' = [turnState EXCEPT ![turn] = "Finished"]
+     /\ UNCHANGED <<epoch, turn, turnEpoch, phase, unit, unitOpen, part,

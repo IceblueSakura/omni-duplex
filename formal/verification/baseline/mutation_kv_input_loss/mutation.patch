@@ -1,0 +1,11 @@
+--- original/KvInterleave.tla
++++ mutated/KvInterleave.tla
+@@ -159,7 +159,7 @@
+     /\ interruptCount < MaxInterrupts
+     /\ UnacknowledgedOutputs # {}
+     /\ LET removed == UnacknowledgedOutputs
+-       IN /\ ledger' = Keep(ledger, SeqSet(ledger) \ removed)
++       IN /\ ledger' = Keep(ledger, OutputEvents \ removed)
+           /\ applied' = applied \ removed
+           /\ cancelledOutputs' = cancelledOutputs \cup removed
+     /\ recovery' = "Recovering"

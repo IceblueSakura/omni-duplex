@@ -1,0 +1,11 @@
+--- original/OmniDuplexRuntime.tla
++++ mutated/OmniDuplexRuntime.tla
+@@ -211,7 +211,7 @@
+     /\ s.life # "Quarantined"
+     /\ \E p \in Slots :
+         /\ s.slotState[p] = "Retiring"
+-        /\ Refs(p) = {}
++        /\ TRUE
+         /\ s' = [s EXCEPT !.slotState[p] = "Free", !.slotOwner[p] = 0]
+         /\ evt' = Event("ReclaimSlot", p, "")
+ 

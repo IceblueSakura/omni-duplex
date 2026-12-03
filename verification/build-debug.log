@@ -1,0 +1,78 @@
+$ ['/workspace/scratch/9077c3427eb7/build-tools/cmake-3.31.6/cmake/data/bin/cmake', '-S', '/workspace/scratch/9077c3427eb7/omni-duplex-runtime-cpp-v1', '-B', '/workspace/scratch/9077c3427eb7/cpp-build-debug', '-DCMAKE_BUILD_TYPE=Debug', '-DCMAKE_CXX_FLAGS=-Wall -Wextra -Wpedantic -Werror', '-DOMNI_SANITIZER=none']
+-- Configuring done (0.0s)
+-- Generating done (0.0s)
+-- Build files have been written to: /workspace/scratch/9077c3427eb7/cpp-build-debug
+$ ['/workspace/scratch/9077c3427eb7/build-tools/cmake-3.31.6/cmake/data/bin/cmake', '--build', '/workspace/scratch/9077c3427eb7/cpp-build-debug', '--parallel', '3']
+[ 20%] Building CXX object CMakeFiles/omni_runtime.dir/src/trace.cpp.o
+[ 20%] Building CXX object CMakeFiles/omni_runtime.dir/src/runtime.cpp.o
+[ 30%] Building CXX object CMakeFiles/omni_runtime.dir/src/manual_backend.cpp.o
+[ 40%] Linking CXX static library libomni_runtime.a
+[ 40%] Built target omni_runtime
+[ 50%] Building CXX object CMakeFiles/omni_adapter_tests.dir/tests/adapter_tests.cpp.o
+[ 60%] Building CXX object CMakeFiles/omni_runtime_demo.dir/examples/omni_runtime_demo.cpp.o
+[ 70%] Building CXX object CMakeFiles/omni_runtime_tests.dir/tests/runtime_tests.cpp.o
+[ 80%] Linking CXX executable omni_adapter_tests
+[ 80%] Built target omni_adapter_tests
+[ 90%] Linking CXX executable omni_runtime_demo
+[ 90%] Built target omni_runtime_demo
+[100%] Linking CXX executable omni_runtime_tests
+[100%] Built target omni_runtime_tests
+$ ['/workspace/scratch/9077c3427eb7/build-tools/cmake-3.31.6/cmake/data/bin/ctest', '--test-dir', '/workspace/scratch/9077c3427eb7/cpp-build-debug', '--output-on-failure', '-V']
+Internal ctest changing into directory: /workspace/scratch/9077c3427eb7/cpp-build-debug
+UpdateCTestConfiguration  from :/workspace/scratch/9077c3427eb7/cpp-build-debug/DartConfiguration.tcl
+Parse Config file:/workspace/scratch/9077c3427eb7/cpp-build-debug/DartConfiguration.tcl
+UpdateCTestConfiguration  from :/workspace/scratch/9077c3427eb7/cpp-build-debug/DartConfiguration.tcl
+Parse Config file:/workspace/scratch/9077c3427eb7/cpp-build-debug/DartConfiguration.tcl
+Test project /workspace/scratch/9077c3427eb7/cpp-build-debug
+Constructing a list of tests
+Done constructing a list of tests
+Updating test list for fixtures
+Added 0 tests to meet fixture requirements
+Checking test dependency graph...
+Checking test dependency graph end
+test 1
+    Start 1: runtime_protocol
+
+1: Test command: /workspace/scratch/9077c3427eb7/cpp-build-debug/omni_runtime_tests
+1: Working Directory: /workspace/scratch/9077c3427eb7/cpp-build-debug
+1: Test timeout computed to be: 1500
+1: [PASS] initial and terminal lifecycle
+1: [PASS] pipeline identity and listen completion
+1: [PASS] input and job backpressure
+1: [PASS] round robin ready-stage competition
+1: [PASS] ordered publication and bounded audio
+1: [PASS] interrupt holds TTS and T2W leases
+1: [PASS] interrupt after render dequeue
+1: [PASS] LLM interruption preserves input order
+1: [PASS] invalid duplicate and foreign completions
+1: [PASS] slot reuse rejects an old lease
+1: [PASS] suspend drains and resumes accepted input
+1: [PASS] close settles queued and in-flight input
+1: [PASS] fault escalation waits for completion
+1: [PASS] quarantine retains unknown device work
+1: [PASS] invalid config checked before allocation
+1: [PASS] nonowner operations reject transactionally
+1: [PASS] validator rejects malformed shapes and early free
+1: 17/17 tests passed; 1073 always-on checks executed
+1/2 Test #1: runtime_protocol .................   Passed    0.00 sec
+test 2
+    Start 2: backend_adapter
+
+2: Test command: /workspace/scratch/9077c3427eb7/cpp-build-debug/omni_adapter_tests
+2: Working Directory: /workspace/scratch/9077c3427eb7/cpp-build-debug
+2: Test timeout computed to be: 1500
+2: [PASS] constructor and empty poll
+2: [PASS] cancel preserves pending and ready records
+2: [PASS] cancel is not completion
+2: [PASS] ready consumes capacity and rejection remains retryable
+2: [PASS] lifetime token replay is rejected
+2: [PASS] foreign and invalid submits leave queues unchanged
+2: [PASS] completion checks full token and decision
+2: [PASS] completion event mapping
+2: [PASS] adapter completion returns to runtime owner
+2: 9/9 adapter tests passed; 247 always-on checks executed
+2/2 Test #2: backend_adapter ..................   Passed    0.00 sec
+
+100% tests passed, 0 tests failed out of 2
+
+Total Test time (real) =   0.01 sec

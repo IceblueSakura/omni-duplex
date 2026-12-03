@@ -1,0 +1,10 @@
+--- original/StreamingBoundaries.tla
++++ mutated/StreamingBoundaries.tla
+@@ -242,7 +242,6 @@
+ 
+ PlayCurrent ==
+     /\ Len(pcmQ) > 0
+-    /\ Head(pcmQ).epoch = epoch
+     /\ LET p == Head(pcmQ)
+        IN played' = [played EXCEPT ![p.turn] = Append(@,
+               [number |-> p.number, tokens |-> p.tokens, final |-> p.final,

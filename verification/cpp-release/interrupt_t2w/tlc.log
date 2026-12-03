@@ -1,0 +1,704 @@
+@!@!@STARTMSG 2262:0 @!@!@
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+@!@!@ENDMSG 2262 @!@!@
+@!@!@STARTMSG 2187:0 @!@!@
+Running breadth-first search Model-Checking with fp 39 and seed 1022888743085262743 with 1 worker on 9 cores with 455MB heap and 64MB offheap memory [pid: 145] (Linux 6.18.64 amd64, Debian 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+@!@!@ENDMSG 2187 @!@!@
+@!@!@STARTMSG 2220:0 @!@!@
+Starting SANY...
+@!@!@ENDMSG 2220 @!@!@
+Parsing file /tmp/omni-trace-cgwonu2h/OmniTraceCheck.tla
+Parsing file /tmp/omni-trace-cgwonu2h/OmniDuplexRuntime.tla
+Parsing file /tmp/omni-trace-cgwonu2h/TraceData.tla
+Parsing file /tmp/Integers.tla
+Parsing file /tmp/Sequences.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/Naturals.tla
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module OmniDuplexRuntime
+Semantic processing of module TraceData
+Semantic processing of module OmniTraceCheck
+@!@!@STARTMSG 2219:0 @!@!@
+SANY finished.
+@!@!@ENDMSG 2219 @!@!@
+@!@!@STARTMSG 2185:0 @!@!@
+Starting... (2026-12-02 20:33:56)
+@!@!@ENDMSG 2185 @!@!@
+@!@!@STARTMSG 2189:0 @!@!@
+Computing initial states...
+@!@!@ENDMSG 2189 @!@!@
+@!@!@STARTMSG 2190:0 @!@!@
+Finished computing initial states: 1 distinct state generated at 2026-12-02 20:33:56.
+@!@!@ENDMSG 2190 @!@!@
+@!@!@STARTMSG 2110:1 @!@!@
+Invariant TraceNotComplete is violated.
+@!@!@ENDMSG 2110 @!@!@
+@!@!@STARTMSG 2121:1 @!@!@
+The behavior up to this point is:
+@!@!@ENDMSG 2121 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+1: <Initial predicate>
+/\ evt = [kind |-> "Init", id |-> 0, detail |-> ""]
+/\ s = [ jobs |-> {},
+  input |-> <<"Absent", "Absent">>,
+  slotState |-> <<"Free", "Free">>,
+  chunk |-> <<"None", "None">>,
+  chunkEpoch |-> <<0, 0>>,
+  epoch |-> 0,
+  slotOwner |-> <<0, 0>>,
+  life |-> "Uninit",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 0,
+  committed |-> 0,
+  slotLease |-> <<0, 0>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "None" ]
+/\ pos = 1
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+2: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "InitSystem", id |-> 0, detail |-> ""]
+/\ s = [ jobs |-> {},
+  input |-> <<"Absent", "Absent">>,
+  slotState |-> <<"Free", "Free">>,
+  chunk |-> <<"None", "None">>,
+  chunkEpoch |-> <<0, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<0, 0>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 0,
+  committed |-> 0,
+  slotLease |-> <<0, 0>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "None" ]
+/\ pos = 2
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+3: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "AdmitInput", id |-> 1, detail |-> ""]
+/\ s = [ jobs |-> {},
+  input |-> <<"Queued", "Absent">>,
+  slotState |-> <<"Free", "Free">>,
+  chunk |-> <<"None", "None">>,
+  chunkEpoch |-> <<0, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<0, 0>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 1,
+  committed |-> 0,
+  slotLease |-> <<0, 0>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "None" ]
+/\ pos = 3
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+4: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "AdmitInput", id |-> 2, detail |-> ""]
+/\ s = [ jobs |-> {},
+  input |-> <<"Queued", "Queued">>,
+  slotState |-> <<"Free", "Free">>,
+  chunk |-> <<"None", "None">>,
+  chunkEpoch |-> <<0, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<0, 0>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 2,
+  committed |-> 0,
+  slotLease |-> <<0, 0>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "None" ]
+/\ pos = 4
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+5: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "StartEncode", id |-> 1, detail |-> ""]
+/\ s = [ jobs |->
+      { [ id |-> 1,
+          stage |-> "Encode",
+          slot |-> 0,
+          epoch |-> 1,
+          lease |-> 0,
+          gate |-> "Active" ] },
+  input |-> <<"Encoding", "Queued">>,
+  slotState |-> <<"Free", "Free">>,
+  chunk |-> <<"None", "None">>,
+  chunkEpoch |-> <<0, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<0, 0>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 2,
+  committed |-> 0,
+  slotLease |-> <<0, 0>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 2,
+  stopReason |-> "None" ]
+/\ pos = 5
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+6: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "CompleteEncode", id |-> 1, detail |-> ""]
+/\ s = [ jobs |-> {},
+  input |-> <<"Encoded", "Queued">>,
+  slotState |-> <<"Free", "Free">>,
+  chunk |-> <<"None", "None">>,
+  chunkEpoch |-> <<0, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<0, 0>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 2,
+  committed |-> 0,
+  slotLease |-> <<0, 0>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 2,
+  stopReason |-> "None" ]
+/\ pos = 6
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+7: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "StartLlm", id |-> 1, detail |-> ""]
+/\ s = [ jobs |->
+      { [ id |-> 1,
+          stage |-> "LLM",
+          slot |-> 1,
+          epoch |-> 1,
+          lease |-> 1,
+          gate |-> "Active" ] },
+  input |-> <<"LLM", "Queued">>,
+  slotState |-> <<"LLM", "Free">>,
+  chunk |-> <<"None", "None">>,
+  chunkEpoch |-> <<0, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<1, 0>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 2,
+  committed |-> 0,
+  slotLease |-> <<1, 0>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 3,
+  stopReason |-> "None" ]
+/\ pos = 7
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+8: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "StartEncode", id |-> 2, detail |-> ""]
+/\ s = [ jobs |->
+      { [ id |-> 1,
+          stage |-> "LLM",
+          slot |-> 1,
+          epoch |-> 1,
+          lease |-> 1,
+          gate |-> "Active" ],
+        [ id |-> 2,
+          stage |-> "Encode",
+          slot |-> 0,
+          epoch |-> 1,
+          lease |-> 0,
+          gate |-> "Active" ] },
+  input |-> <<"LLM", "Encoding">>,
+  slotState |-> <<"LLM", "Free">>,
+  chunk |-> <<"None", "None">>,
+  chunkEpoch |-> <<0, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<1, 0>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 2,
+  committed |-> 0,
+  slotLease |-> <<1, 0>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 2,
+  stopReason |-> "None" ]
+/\ pos = 8
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+9: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "CompleteLlm", id |-> 1, detail |-> "Speak"]
+/\ s = [ jobs |->
+      { [ id |-> 2,
+          stage |-> "Encode",
+          slot |-> 0,
+          epoch |-> 1,
+          lease |-> 0,
+          gate |-> "Active" ] },
+  input |-> <<"Done", "Encoding">>,
+  slotState |-> <<"Hidden", "Free">>,
+  chunk |-> <<"Hidden", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<1, 0>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Speaking",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 2,
+  committed |-> 1,
+  slotLease |-> <<1, 0>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 2,
+  stopReason |-> "None" ]
+/\ pos = 9
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+10: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "StartTts", id |-> 1, detail |-> ""]
+/\ s = [ jobs |->
+      { [ id |-> 1,
+          stage |-> "TTS",
+          slot |-> 1,
+          epoch |-> 1,
+          lease |-> 1,
+          gate |-> "Active" ],
+        [ id |-> 2,
+          stage |-> "Encode",
+          slot |-> 0,
+          epoch |-> 1,
+          lease |-> 0,
+          gate |-> "Active" ] },
+  input |-> <<"Done", "Encoding">>,
+  slotState |-> <<"TTS", "Free">>,
+  chunk |-> <<"TTS", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<1, 0>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Speaking",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 2,
+  committed |-> 1,
+  slotLease |-> <<1, 0>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 4,
+  stopReason |-> "None" ]
+/\ pos = 10
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+11: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "CompleteEncode", id |-> 2, detail |-> ""]
+/\ s = [ jobs |->
+      { [ id |-> 1,
+          stage |-> "TTS",
+          slot |-> 1,
+          epoch |-> 1,
+          lease |-> 1,
+          gate |-> "Active" ] },
+  input |-> <<"Done", "Encoded">>,
+  slotState |-> <<"TTS", "Free">>,
+  chunk |-> <<"TTS", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<1, 0>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Speaking",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 2,
+  committed |-> 1,
+  slotLease |-> <<1, 0>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 4,
+  stopReason |-> "None" ]
+/\ pos = 11
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+12: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "StartLlm", id |-> 2, detail |-> ""]
+/\ s = [ jobs |->
+      { [ id |-> 1,
+          stage |-> "TTS",
+          slot |-> 1,
+          epoch |-> 1,
+          lease |-> 1,
+          gate |-> "Active" ],
+        [ id |-> 2,
+          stage |-> "LLM",
+          slot |-> 2,
+          epoch |-> 1,
+          lease |-> 1,
+          gate |-> "Active" ] },
+  input |-> <<"Done", "LLM">>,
+  slotState |-> <<"TTS", "LLM">>,
+  chunk |-> <<"TTS", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<1, 2>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Speaking",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 2,
+  committed |-> 1,
+  slotLease |-> <<1, 1>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 3,
+  stopReason |-> "None" ]
+/\ pos = 12
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+13: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "CompleteTts", id |-> 1, detail |-> ""]
+/\ s = [ jobs |->
+      { [ id |-> 2,
+          stage |-> "LLM",
+          slot |-> 2,
+          epoch |-> 1,
+          lease |-> 1,
+          gate |-> "Active" ] },
+  input |-> <<"Done", "LLM">>,
+  slotState |-> <<"Tokens", "LLM">>,
+  chunk |-> <<"Tokens", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<1, 2>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Speaking",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 2,
+  committed |-> 1,
+  slotLease |-> <<1, 1>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 3,
+  stopReason |-> "None" ]
+/\ pos = 13
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+14: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "StartT2w", id |-> 1, detail |-> ""]
+/\ s = [ jobs |->
+      { [ id |-> 1,
+          stage |-> "T2W",
+          slot |-> 1,
+          epoch |-> 1,
+          lease |-> 1,
+          gate |-> "Active" ],
+        [ id |-> 2,
+          stage |-> "LLM",
+          slot |-> 2,
+          epoch |-> 1,
+          lease |-> 1,
+          gate |-> "Active" ] },
+  input |-> <<"Done", "LLM">>,
+  slotState |-> <<"T2W", "LLM">>,
+  chunk |-> <<"T2W", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<1, 2>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Speaking",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 2,
+  committed |-> 1,
+  slotLease |-> <<1, 1>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "None" ]
+/\ pos = 14
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+15: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "UserInterrupt", id |-> 0, detail |-> ""]
+/\ s = [ jobs |->
+      { [ id |-> 1,
+          stage |-> "T2W",
+          slot |-> 1,
+          epoch |-> 1,
+          lease |-> 1,
+          gate |-> "Active" ],
+        [ id |-> 2,
+          stage |-> "LLM",
+          slot |-> 2,
+          epoch |-> 1,
+          lease |-> 1,
+          gate |-> "Active" ] },
+  input |-> <<"Done", "LLM">>,
+  slotState |-> <<"Retiring", "Retiring">>,
+  chunk |-> <<"Cancelled", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 2,
+  slotOwner |-> <<1, 2>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 1,
+  suspends |-> 0,
+  admitted |-> 2,
+  committed |-> 1,
+  slotLease |-> <<1, 1>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "None" ]
+/\ pos = 15
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+16: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "CompleteLlm", id |-> 2, detail |-> "Speak"]
+/\ s = [ jobs |->
+      { [ id |-> 1,
+          stage |-> "T2W",
+          slot |-> 1,
+          epoch |-> 1,
+          lease |-> 1,
+          gate |-> "Active" ] },
+  input |-> <<"Done", "Done">>,
+  slotState |-> <<"Retiring", "Retiring">>,
+  chunk |-> <<"Cancelled", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 2,
+  slotOwner |-> <<1, 2>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 1,
+  suspends |-> 0,
+  admitted |-> 2,
+  committed |-> 2,
+  slotLease |-> <<1, 1>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "None" ]
+/\ pos = 16
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+17: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "ReclaimSlot", id |-> 2, detail |-> ""]
+/\ s = [ jobs |->
+      { [ id |-> 1,
+          stage |-> "T2W",
+          slot |-> 1,
+          epoch |-> 1,
+          lease |-> 1,
+          gate |-> "Active" ] },
+  input |-> <<"Done", "Done">>,
+  slotState |-> <<"Retiring", "Free">>,
+  chunk |-> <<"Cancelled", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 2,
+  slotOwner |-> <<1, 0>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 1,
+  suspends |-> 0,
+  admitted |-> 2,
+  committed |-> 2,
+  slotLease |-> <<1, 1>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "None" ]
+/\ pos = 17
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+18: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "CompleteT2w", id |-> 1, detail |-> ""]
+/\ s = [ jobs |-> {},
+  input |-> <<"Done", "Done">>,
+  slotState |-> <<"Retiring", "Free">>,
+  chunk |-> <<"Cancelled", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 2,
+  slotOwner |-> <<1, 0>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 1,
+  suspends |-> 0,
+  admitted |-> 2,
+  committed |-> 2,
+  slotLease |-> <<1, 1>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "None" ]
+/\ pos = 18
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+19: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "ReclaimSlot", id |-> 1, detail |-> ""]
+/\ s = [ jobs |-> {},
+  input |-> <<"Done", "Done">>,
+  slotState |-> <<"Free", "Free">>,
+  chunk |-> <<"Cancelled", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 2,
+  slotOwner |-> <<0, 0>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 1,
+  suspends |-> 0,
+  admitted |-> 2,
+  committed |-> 2,
+  slotLease |-> <<1, 1>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "None" ]
+/\ pos = 19
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+20: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "FinishScenario", id |-> 0, detail |-> ""]
+/\ s = [ jobs |-> {},
+  input |-> <<"Done", "Done">>,
+  slotState |-> <<"Free", "Free">>,
+  chunk |-> <<"Cancelled", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 3,
+  slotOwner |-> <<0, 0>>,
+  life |-> "Closing",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 1,
+  suspends |-> 0,
+  admitted |-> 2,
+  committed |-> 2,
+  slotLease |-> <<1, 1>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "Close" ]
+/\ pos = 20
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2217:4 @!@!@
+21: <TraceNext line 12, col 14 to line 15, col 39 of module OmniTraceCheck>
+/\ evt = [kind |-> "CompleteClose", id |-> 0, detail |-> ""]
+/\ s = [ jobs |-> {},
+  input |-> <<"Done", "Done">>,
+  slotState |-> <<"Free", "Free">>,
+  chunk |-> <<"Cancelled", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 3,
+  slotOwner |-> <<0, 0>>,
+  life |-> "Closed",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 1,
+  suspends |-> 0,
+  admitted |-> 2,
+  committed |-> 2,
+  slotLease |-> <<1, 1>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "Close" ]
+/\ pos = 21
+
+@!@!@ENDMSG 2217 @!@!@
+@!@!@STARTMSG 2200:0 @!@!@
+Progress(21) at 2026-12-02 20:33:56: 21 states generated (2,086 s/min), 21 distinct states found (2,086 ds/min), 0 states left on queue.
+@!@!@ENDMSG 2200 @!@!@
+@!@!@STARTMSG 2199:0 @!@!@
+21 states generated, 21 distinct states found, 0 states left on queue.
+@!@!@ENDMSG 2199 @!@!@
+@!@!@STARTMSG 2194:0 @!@!@
+The depth of the complete state graph search is 21.
+@!@!@ENDMSG 2194 @!@!@
+@!@!@STARTMSG 2268:0 @!@!@
+The average outdegree of the complete state graph is 1 (minimum is 1, the maximum 1 and the 95th percentile is 1).
+@!@!@ENDMSG 2268 @!@!@
+@!@!@STARTMSG 2186:0 @!@!@
+Finished in 612ms at (2026-12-02 20:33:56)
+@!@!@ENDMSG 2186 @!@!@

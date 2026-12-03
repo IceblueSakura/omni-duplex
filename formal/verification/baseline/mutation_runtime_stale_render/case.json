@@ -1,0 +1,43 @@
+{
+  "name": "mutation_runtime_stale_render",
+  "kind": "mutation",
+  "model": "OmniDuplexRuntime",
+  "source_config": "OmniDuplexRuntime.cfg",
+  "module_sha256": "2184099c59750fdc60ad056d132ebed2cb990e1e491c0ee05e40a9c47f6859b6",
+  "config_sha256": "94f826540f868dc9573e711d4ead5d36b1342c2eca8d2ecec6646ca4fdd4f8c5",
+  "expected_invariant": "NoStaleRender",
+  "description": "Remove epoch and cancellation revalidation at the render commit point.",
+  "log": "mutation_runtime_stale_render/tlc.log",
+  "timeout_seconds": 120.0,
+  "command_template": [
+    "java",
+    "-Xmx768m",
+    "-XX:+UseParallelGC",
+    "-cp",
+    "<TLA2TOOLS_JAR>",
+    "tlc2.TLC",
+    "-workers",
+    "1",
+    "-seed",
+    "1",
+    "-fp",
+    "0",
+    "-metadir",
+    "states",
+    "-config",
+    "OmniDuplexRuntime.cfg",
+    "OmniDuplexRuntime.tla"
+  ],
+  "generated": 1136,
+  "distinct": 662,
+  "remaining": 117,
+  "depth": 15,
+  "tlc_version": "2.19 of 08 August 2024 (rev: 5a47802)",
+  "exit_code": 12,
+  "timed_out": false,
+  "elapsed_seconds": 0.974,
+  "violated_invariants": [
+    "NoStaleRender"
+  ],
+  "status": "passed"
+}

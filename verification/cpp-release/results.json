@@ -1,0 +1,311 @@
+{
+  "scope": "finite real C++ execution traces; not a proof of all implementation behaviors",
+  "started_at_utc": "2026-12-03T04:33:51.204868+00:00",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "python": "3.12.16",
+  "binary_sha256": "e077707af9dea086095784f604345d050823a15f04681cb19d6fcc1187166eca",
+  "tla2tools_sha256": "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88",
+  "source_sha256": {
+    "examples/omni_runtime_demo.cpp": "10ca1ca5bea40a086df5ac4d3544df2c7551503430a67a06f4320fbafaa52089",
+    "formal/scripts/check_trace.py": "b9f618422bccf5ccc2408ad2c1f873c678585065048f8482697f9cc635cb6865",
+    "formal/specs/OmniDuplexRuntime.tla": "3902761c5a32bcfde08bcfe3e253348f47fbf7fb755d76b18b6a99268b46339a",
+    "formal/specs/OmniTraceCheck.tla": "3681cfcc0656f5375fe1466555e2a5f4fcd2adc71b7145df795df839ee1e2b4a",
+    "include/omni/backend.hpp": "0a0177cc1f22510eecde3f2f127b4468cd4a0463e4d0f76f336d93ffda342ba9",
+    "include/omni/manual_backend.hpp": "3790d00c6542bb492733b5c39bb1d2d9a2724ef7cc5291f04ce861c9f2ab5094",
+    "include/omni/runtime.hpp": "03e6c77f99f33140fbaf1a5fd4f7daf776bc1ef6f4cb3cb26eea56368a76109b",
+    "include/omni/trace.hpp": "6e184a55e3ee6376650304fe4cc76b76805228ce4705a44a234f6da4f703cfdb",
+    "scripts/verify_cpp_traces.py": "2b50649b5cc1c28ce7d64eddd03ca1f4bff696455bba6aa60e7f6fd884dcc8f7",
+    "src/manual_backend.cpp": "fe4d890c64377ea6d9a772915be550fa7540a1e0e85a84488d290428009abd30",
+    "src/runtime.cpp": "cef13fef67c05d1ceffad2c6887ef3071e7b72100b5f805f12c50cb3365f8d45",
+    "src/trace.cpp": "9fc170fad8b6fcc59faed3f5d3b9996044ec4fc0a967a1787158e9408bb91b4c"
+  },
+  "cases": [
+    {
+      "scenario": "normal",
+      "passed": true,
+      "demo": {
+        "returncode": 0,
+        "seconds": 0.004
+      },
+      "summary": {
+        "scenario": "normal",
+        "transitions": 29,
+        "life": "Closed",
+        "admitted": 2,
+        "committed": 2,
+        "accepted_audio": 2,
+        "dropped_audio": 0,
+        "backend_outstanding": 0
+      },
+      "snapshots": 30,
+      "outcome_problems": [],
+      "checker": {
+        "returncode": 0,
+        "seconds": 1.449
+      },
+      "trace_sha256": "25978c987acf964012f4960f5b216a9f4d173228d3413fc30a65775acb8c0590",
+      "config_sha256": "bc62623417e1b590a707c5da6e6b015bffea1a772f2993590e3d8b0e5a49cdbb"
+    },
+    {
+      "scenario": "normal_reverse",
+      "passed": true,
+      "demo": {
+        "returncode": 0,
+        "seconds": 0.003
+      },
+      "summary": {
+        "scenario": "normal_reverse",
+        "transitions": 29,
+        "life": "Closed",
+        "admitted": 2,
+        "committed": 2,
+        "accepted_audio": 2,
+        "dropped_audio": 0,
+        "backend_outstanding": 0
+      },
+      "snapshots": 30,
+      "outcome_problems": [],
+      "checker": {
+        "returncode": 0,
+        "seconds": 1.183
+      },
+      "trace_sha256": "68dab2e20925ae3728626a455119f5921b7753332751aa86207f3f6ae8db8faa",
+      "config_sha256": "bc62623417e1b590a707c5da6e6b015bffea1a772f2993590e3d8b0e5a49cdbb"
+    },
+    {
+      "scenario": "listen",
+      "passed": true,
+      "demo": {
+        "returncode": 0,
+        "seconds": 0.002
+      },
+      "summary": {
+        "scenario": "listen",
+        "transitions": 15,
+        "life": "Closed",
+        "admitted": 2,
+        "committed": 2,
+        "accepted_audio": 0,
+        "dropped_audio": 0,
+        "backend_outstanding": 0
+      },
+      "snapshots": 16,
+      "outcome_problems": [],
+      "checker": {
+        "returncode": 0,
+        "seconds": 1.083
+      },
+      "trace_sha256": "ba353745d2af11fe55ce29480f1b12cdc1fd50cd0b9fd8d9dcf41ed4a9716c84",
+      "config_sha256": "bc62623417e1b590a707c5da6e6b015bffea1a772f2993590e3d8b0e5a49cdbb"
+    },
+    {
+      "scenario": "interrupt_tts",
+      "passed": true,
+      "demo": {
+        "returncode": 0,
+        "seconds": 0.003
+      },
+      "summary": {
+        "scenario": "interrupt_tts",
+        "transitions": 25,
+        "life": "Closed",
+        "admitted": 2,
+        "committed": 2,
+        "accepted_audio": 1,
+        "dropped_audio": 0,
+        "backend_outstanding": 0
+      },
+      "snapshots": 26,
+      "outcome_problems": [],
+      "checker": {
+        "returncode": 0,
+        "seconds": 1.117
+      },
+      "trace_sha256": "3ceab7611904a3a25cf905da72776e5425f5062f2a28d4a3ac2fd3ba4e4ff3ee",
+      "config_sha256": "bc62623417e1b590a707c5da6e6b015bffea1a772f2993590e3d8b0e5a49cdbb"
+    },
+    {
+      "scenario": "interrupt_t2w",
+      "passed": true,
+      "demo": {
+        "returncode": 0,
+        "seconds": 0.002
+      },
+      "summary": {
+        "scenario": "interrupt_t2w",
+        "transitions": 20,
+        "life": "Closed",
+        "admitted": 2,
+        "committed": 2,
+        "accepted_audio": 0,
+        "dropped_audio": 0,
+        "backend_outstanding": 0
+      },
+      "snapshots": 21,
+      "outcome_problems": [],
+      "checker": {
+        "returncode": 0,
+        "seconds": 1.039
+      },
+      "trace_sha256": "9c50fb29b5b854f525d279b84e40737c8400f1da819470e9589b4246fa9a22c7",
+      "config_sha256": "bc62623417e1b590a707c5da6e6b015bffea1a772f2993590e3d8b0e5a49cdbb"
+    },
+    {
+      "scenario": "interrupt_render",
+      "passed": true,
+      "demo": {
+        "returncode": 0,
+        "seconds": 0.004
+      },
+      "summary": {
+        "scenario": "interrupt_render",
+        "transitions": 25,
+        "life": "Closed",
+        "admitted": 2,
+        "committed": 2,
+        "accepted_audio": 0,
+        "dropped_audio": 1,
+        "backend_outstanding": 0
+      },
+      "snapshots": 26,
+      "outcome_problems": [],
+      "checker": {
+        "returncode": 0,
+        "seconds": 1.16
+      },
+      "trace_sha256": "6f9dc8b9860c6266c0e3f4ad17e2a6ad580247eeb8a97b5e8a83505ea6886301",
+      "config_sha256": "bc62623417e1b590a707c5da6e6b015bffea1a772f2993590e3d8b0e5a49cdbb"
+    },
+    {
+      "scenario": "suspend",
+      "passed": true,
+      "demo": {
+        "returncode": 0,
+        "seconds": 0.002
+      },
+      "summary": {
+        "scenario": "suspend",
+        "transitions": 32,
+        "life": "Closed",
+        "admitted": 2,
+        "committed": 2,
+        "accepted_audio": 2,
+        "dropped_audio": 0,
+        "backend_outstanding": 0
+      },
+      "snapshots": 33,
+      "outcome_problems": [],
+      "checker": {
+        "returncode": 0,
+        "seconds": 1.164
+      },
+      "trace_sha256": "3e5f62f9abd3a53fe71680959f285474598d9ef8b642314b3368d9e1ac255438",
+      "config_sha256": "bc62623417e1b590a707c5da6e6b015bffea1a772f2993590e3d8b0e5a49cdbb"
+    },
+    {
+      "scenario": "close_in_flight",
+      "passed": true,
+      "demo": {
+        "returncode": 0,
+        "seconds": 0.003
+      },
+      "summary": {
+        "scenario": "close_in_flight",
+        "transitions": 10,
+        "life": "Closed",
+        "admitted": 2,
+        "committed": 0,
+        "accepted_audio": 0,
+        "dropped_audio": 0,
+        "backend_outstanding": 0
+      },
+      "snapshots": 11,
+      "outcome_problems": [],
+      "checker": {
+        "returncode": 0,
+        "seconds": 0.991
+      },
+      "trace_sha256": "292b8b032f3c6c81d84a07070849e80f438e6b59a4399ba0f4b8a7c2d7750804",
+      "config_sha256": "bc62623417e1b590a707c5da6e6b015bffea1a772f2993590e3d8b0e5a49cdbb"
+    },
+    {
+      "scenario": "fault",
+      "passed": true,
+      "demo": {
+        "returncode": 0,
+        "seconds": 0.002
+      },
+      "summary": {
+        "scenario": "fault",
+        "transitions": 14,
+        "life": "Failed",
+        "admitted": 2,
+        "committed": 1,
+        "accepted_audio": 0,
+        "dropped_audio": 0,
+        "backend_outstanding": 0
+      },
+      "snapshots": 15,
+      "outcome_problems": [],
+      "checker": {
+        "returncode": 0,
+        "seconds": 1.019
+      },
+      "trace_sha256": "587b7a2a1ec4f1f70cfeb2616bbf362ce58607af8f3f8404ae0a6e97748fb80e",
+      "config_sha256": "bc62623417e1b590a707c5da6e6b015bffea1a772f2993590e3d8b0e5a49cdbb"
+    },
+    {
+      "scenario": "quarantine",
+      "passed": true,
+      "demo": {
+        "returncode": 0,
+        "seconds": 0.002
+      },
+      "summary": {
+        "scenario": "quarantine",
+        "transitions": 11,
+        "life": "Quarantined",
+        "admitted": 2,
+        "committed": 1,
+        "accepted_audio": 0,
+        "dropped_audio": 0,
+        "backend_outstanding": 2
+      },
+      "snapshots": 12,
+      "outcome_problems": [],
+      "checker": {
+        "returncode": 0,
+        "seconds": 1.03
+      },
+      "trace_sha256": "b8c2a07659de4c52d9cae06dece2e9312f6f71a88adcd502ebd067e64d84e455",
+      "config_sha256": "bc62623417e1b590a707c5da6e6b015bffea1a772f2993590e3d8b0e5a49cdbb"
+    },
+    {
+      "scenario": "slot_reuse",
+      "passed": true,
+      "demo": {
+        "returncode": 0,
+        "seconds": 0.003
+      },
+      "summary": {
+        "scenario": "slot_reuse",
+        "transitions": 29,
+        "life": "Closed",
+        "admitted": 2,
+        "committed": 2,
+        "accepted_audio": 2,
+        "dropped_audio": 0,
+        "backend_outstanding": 0
+      },
+      "snapshots": 30,
+      "outcome_problems": [],
+      "checker": {
+        "returncode": 0,
+        "seconds": 1.077
+      },
+      "trace_sha256": "e72d0658ee59edf07b66e8675fbd7a5166d39acda07f5f400b3227094c03905f",
+      "config_sha256": "a6a862d0d41e4905b2ef2a79976d52ff1d0d0f7a6f148a7cbacdabd3b3862a33"
+    }
+  ],
+  "passed": true
+}

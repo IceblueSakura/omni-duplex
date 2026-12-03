@@ -1,0 +1,14 @@
+--- original/StreamingBoundaries.tla
++++ mutated/StreamingBoundaries.tla
+@@ -195,9 +195,10 @@
+     /\ Len(acousticQ) > 0
+     /\ Head(acousticQ).kind = "chunk_end"
+     /\ acousticQ' = Tail(acousticQ)
++    /\ buffer' = <<>>
+     \* A normal condition chunk boundary never clears the overlap/tail state.
+     /\ UNCHANGED <<epoch, turn, turnState, turnEpoch, phase, unit, unitOpen,
+-                    part, conditionQ, buffer, eosSeen, produced, windows,
++                    part, conditionQ, eosSeen, produced, windows,
+                     pcmQ, played>>
+ 
+ TakeTurnEnd ==

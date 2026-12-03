@@ -1,0 +1,390 @@
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 0 and seed 1 with 1 worker on 9 cores with 683MB heap and 64MB offheap memory [pid: 322] (Linux 6.18.64 amd64, Debian 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /tmp/omni-tla-axzh5xt8/OmniDuplexRuntime.tla
+Parsing file /tmp/Integers.tla
+Parsing file /tmp/Sequences.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/Naturals.tla
+Semantic processing of module Naturals
+Semantic processing of module Integers
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module OmniDuplexRuntime
+Starting... (2026-12-02 20:02:47)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-02 20:02:47.
+Error: Invariant NoStaleRender is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ evt = [kind |-> "Init", id |-> 0, detail |-> ""]
+/\ s = [ jobs |-> {},
+  input |-> <<"Absent", "Absent">>,
+  slotState |-> <<"Free">>,
+  chunk |-> <<"None", "None">>,
+  chunkEpoch |-> <<0, 0>>,
+  epoch |-> 0,
+  slotOwner |-> <<0>>,
+  life |-> "Uninit",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 0,
+  committed |-> 0,
+  slotLease |-> <<0>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "None" ]
+
+State 2: <InitSystem line 80, col 5 to line 82, col 40 of module OmniDuplexRuntime>
+/\ evt = [kind |-> "InitSystem", id |-> 0, detail |-> ""]
+/\ s = [ jobs |-> {},
+  input |-> <<"Absent", "Absent">>,
+  slotState |-> <<"Free">>,
+  chunk |-> <<"None", "None">>,
+  chunkEpoch |-> <<0, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<0>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 0,
+  committed |-> 0,
+  slotLease |-> <<0>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "None" ]
+
+State 3: <AdmitInput line 85, col 5 to line 90, col 46 of module OmniDuplexRuntime>
+/\ evt = [kind |-> "AdmitInput", id |-> 1, detail |-> ""]
+/\ s = [ jobs |-> {},
+  input |-> <<"Queued", "Absent">>,
+  slotState |-> <<"Free">>,
+  chunk |-> <<"None", "None">>,
+  chunkEpoch |-> <<0, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<0>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 1,
+  committed |-> 0,
+  slotLease |-> <<0>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "None" ]
+
+State 4: <StartEncode line 113, col 5 to line 118, col 47 of module OmniDuplexRuntime>
+/\ evt = [kind |-> "StartEncode", id |-> 1, detail |-> ""]
+/\ s = [ jobs |->
+      { [ id |-> 1,
+          stage |-> "Encode",
+          slot |-> 0,
+          epoch |-> 1,
+          lease |-> 0,
+          gate |-> "Active" ] },
+  input |-> <<"Encoding", "Absent">>,
+  slotState |-> <<"Free">>,
+  chunk |-> <<"None", "None">>,
+  chunkEpoch |-> <<0, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<0>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 1,
+  committed |-> 0,
+  slotLease |-> <<0>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 2,
+  stopReason |-> "None" ]
+
+State 5: <CompleteEncode line 152, col 5 to line 156, col 51 of module OmniDuplexRuntime>
+/\ evt = [kind |-> "CompleteEncode", id |-> 1, detail |-> ""]
+/\ s = [ jobs |-> {},
+  input |-> <<"Encoded", "Absent">>,
+  slotState |-> <<"Free">>,
+  chunk |-> <<"None", "None">>,
+  chunkEpoch |-> <<0, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<0>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 1,
+  committed |-> 0,
+  slotLease |-> <<0>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 2,
+  stopReason |-> "None" ]
+
+State 6: <StartLlm line 121, col 5 to line 129, col 44 of module OmniDuplexRuntime>
+/\ evt = [kind |-> "StartLlm", id |-> 1, detail |-> ""]
+/\ s = [ jobs |->
+      { [ id |-> 1,
+          stage |-> "LLM",
+          slot |-> 1,
+          epoch |-> 1,
+          lease |-> 1,
+          gate |-> "Active" ] },
+  input |-> <<"LLM", "Absent">>,
+  slotState |-> <<"LLM">>,
+  chunk |-> <<"None", "None">>,
+  chunkEpoch |-> <<0, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<1>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 1,
+  committed |-> 0,
+  slotLease |-> <<1>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 3,
+  stopReason |-> "None" ]
+
+State 7: <CompleteLlm line 159, col 5 to line 173, col 57 of module OmniDuplexRuntime>
+/\ evt = [kind |-> "CompleteLlm", id |-> 1, detail |-> "Speak"]
+/\ s = [ jobs |-> {},
+  input |-> <<"Done", "Absent">>,
+  slotState |-> <<"Hidden">>,
+  chunk |-> <<"Hidden", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<1>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Speaking",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 1,
+  committed |-> 1,
+  slotLease |-> <<1>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 3,
+  stopReason |-> "None" ]
+
+State 8: <StartTts line 132, col 5 to line 138, col 44 of module OmniDuplexRuntime>
+/\ evt = [kind |-> "StartTts", id |-> 1, detail |-> ""]
+/\ s = [ jobs |->
+      { [ id |-> 1,
+          stage |-> "TTS",
+          slot |-> 1,
+          epoch |-> 1,
+          lease |-> 1,
+          gate |-> "Active" ] },
+  input |-> <<"Done", "Absent">>,
+  slotState |-> <<"TTS">>,
+  chunk |-> <<"TTS", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<1>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Speaking",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 1,
+  committed |-> 1,
+  slotLease |-> <<1>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 4,
+  stopReason |-> "None" ]
+
+State 9: <CompleteTts line 176, col 5 to line 182, col 51 of module OmniDuplexRuntime>
+/\ evt = [kind |-> "CompleteTts", id |-> 1, detail |-> ""]
+/\ s = [ jobs |-> {},
+  input |-> <<"Done", "Absent">>,
+  slotState |-> <<"Tokens">>,
+  chunk |-> <<"Tokens", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<1>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Speaking",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 1,
+  committed |-> 1,
+  slotLease |-> <<1>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 4,
+  stopReason |-> "None" ]
+
+State 10: <StartT2w line 141, col 5 to line 147, col 44 of module OmniDuplexRuntime>
+/\ evt = [kind |-> "StartT2w", id |-> 1, detail |-> ""]
+/\ s = [ jobs |->
+      { [ id |-> 1,
+          stage |-> "T2W",
+          slot |-> 1,
+          epoch |-> 1,
+          lease |-> 1,
+          gate |-> "Active" ] },
+  input |-> <<"Done", "Absent">>,
+  slotState |-> <<"T2W">>,
+  chunk |-> <<"T2W", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<1>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Speaking",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 1,
+  committed |-> 1,
+  slotLease |-> <<1>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "None" ]
+
+State 11: <CompleteT2w line 185, col 5 to line 191, col 51 of module OmniDuplexRuntime>
+/\ evt = [kind |-> "CompleteT2w", id |-> 1, detail |-> ""]
+/\ s = [ jobs |-> {},
+  input |-> <<"Done", "Absent">>,
+  slotState |-> <<"Ready">>,
+  chunk |-> <<"Ready", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<1>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Speaking",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 1,
+  committed |-> 1,
+  slotLease |-> <<1>>,
+  published |-> <<>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "None" ]
+
+State 12: <PublishAudio line 196, col 5 to line 208, col 52 of module OmniDuplexRuntime>
+/\ evt = [kind |-> "PublishAudio", id |-> 1, detail |-> ""]
+/\ s = [ jobs |-> {},
+  input |-> <<"Done", "Absent">>,
+  slotState |-> <<"Retiring">>,
+  chunk |-> <<"Queued", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<1>>,
+  life |-> "Active",
+  audioQ |-> <<1>>,
+  renderPending |-> 0,
+  phase |-> "Speaking",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 1,
+  committed |-> 1,
+  slotLease |-> <<1>>,
+  published |-> <<[id |-> 1, producedEpoch |-> 1, acceptedEpoch |-> 1]>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "None" ]
+
+State 13: <BeginRender line 221, col 5 to line 226, col 47 of module OmniDuplexRuntime>
+/\ evt = [kind |-> "BeginRender", id |-> 1, detail |-> ""]
+/\ s = [ jobs |-> {},
+  input |-> <<"Done", "Absent">>,
+  slotState |-> <<"Retiring">>,
+  chunk |-> <<"RenderPending", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 1,
+  slotOwner |-> <<1>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 1,
+  phase |-> "Speaking",
+  interrupts |-> 0,
+  suspends |-> 0,
+  admitted |-> 1,
+  committed |-> 1,
+  slotLease |-> <<1>>,
+  published |-> <<[id |-> 1, producedEpoch |-> 1, acceptedEpoch |-> 1]>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "None" ]
+
+State 14: <UserInterrupt line 240, col 5 to line 243, col 43 of module OmniDuplexRuntime>
+/\ evt = [kind |-> "UserInterrupt", id |-> 0, detail |-> ""]
+/\ s = [ jobs |-> {},
+  input |-> <<"Done", "Absent">>,
+  slotState |-> <<"Retiring">>,
+  chunk |-> <<"Cancelled", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 2,
+  slotOwner |-> <<1>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 1,
+  phase |-> "Listening",
+  interrupts |-> 1,
+  suspends |-> 0,
+  admitted |-> 1,
+  committed |-> 1,
+  slotLease |-> <<1>>,
+  published |-> <<[id |-> 1, producedEpoch |-> 1, acceptedEpoch |-> 1]>>,
+  rendered |-> <<>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "None" ]
+
+State 15: <CommitRender line 229, col 5 to line 237, col 79 of module OmniDuplexRuntime>
+/\ evt = [kind |-> "CommitRender", id |-> 1, detail |-> "Accept"]
+/\ s = [ jobs |-> {},
+  input |-> <<"Done", "Absent">>,
+  slotState |-> <<"Retiring">>,
+  chunk |-> <<"Rendered", "None">>,
+  chunkEpoch |-> <<1, 0>>,
+  epoch |-> 2,
+  slotOwner |-> <<1>>,
+  life |-> "Active",
+  audioQ |-> <<>>,
+  renderPending |-> 0,
+  phase |-> "Listening",
+  interrupts |-> 1,
+  suspends |-> 0,
+  admitted |-> 1,
+  committed |-> 1,
+  slotLease |-> <<1>>,
+  published |-> <<[id |-> 1, producedEpoch |-> 1, acceptedEpoch |-> 1]>>,
+  rendered |-> <<[id |-> 1, producedEpoch |-> 1, acceptedEpoch |-> 2]>>,
+  dispatchCursor |-> 1,
+  stopReason |-> "None" ]
+
+1136 states generated, 662 distinct states found, 117 states left on queue.
+The depth of the complete state graph search is 15.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 5 and the 95th percentile is 4).
+Finished in 00s at (2026-12-02 20:02:47)

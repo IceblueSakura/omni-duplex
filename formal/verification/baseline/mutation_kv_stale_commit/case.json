@@ -1,0 +1,43 @@
+{
+  "name": "mutation_kv_stale_commit",
+  "kind": "mutation",
+  "model": "KvInterleave",
+  "source_config": "KvInterleave_extended.cfg",
+  "module_sha256": "f23e2e7536320670259ceac0f4b1e22cbc41465c9c4252fca9bc57ffb77f6fa1",
+  "config_sha256": "3a7b1de7430b9628cd7289597a6eb08e5b35e90d5df5d167639fc01cc3f0e165",
+  "expected_invariant": "NoStaleJobCommit",
+  "description": "Bypass both the replay writer fence and completion revision check; either remaining defense can otherwise reject the stale job.",
+  "log": "mutation_kv_stale_commit/tlc.log",
+  "timeout_seconds": 120.0,
+  "command_template": [
+    "java",
+    "-Xmx768m",
+    "-XX:+UseParallelGC",
+    "-cp",
+    "<TLA2TOOLS_JAR>",
+    "tlc2.TLC",
+    "-workers",
+    "1",
+    "-seed",
+    "1",
+    "-fp",
+    "0",
+    "-metadir",
+    "states",
+    "-config",
+    "KvInterleave.cfg",
+    "KvInterleave.tla"
+  ],
+  "generated": 441,
+  "distinct": 311,
+  "remaining": 158,
+  "depth": 7,
+  "tlc_version": "2.19 of 08 August 2024 (rev: 5a47802)",
+  "exit_code": 12,
+  "timed_out": false,
+  "elapsed_seconds": 1.031,
+  "violated_invariants": [
+    "NoStaleJobCommit"
+  ],
+  "status": "passed"
+}

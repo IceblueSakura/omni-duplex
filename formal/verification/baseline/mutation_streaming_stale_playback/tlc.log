@@ -1,0 +1,278 @@
+TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
+Running breadth-first search Model-Checking with fp 0 and seed 1 with 1 worker on 9 cores with 683MB heap and 64MB offheap memory [pid: 131] (Linux 6.18.64 amd64, Debian 21.0.13.1 x86_64, MSBDiskFPSet, DiskStateQueue).
+Parsing file /tmp/omni-tla-1upe289l/StreamingBoundaries.tla
+Parsing file /tmp/Naturals.tla
+Parsing file /tmp/Sequences.tla
+Parsing file /tmp/FiniteSets.tla
+Parsing file /tmp/TLC.tla
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module StreamingBoundaries
+Starting... (2026-12-02 20:05:19)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-02 20:05:20.
+Error: Invariant PlaybackSafety is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ phase = "Speaking"
+/\ epoch = 0
+/\ eosSeen = FALSE
+/\ buffer = <<>>
+/\ pcmQ = <<>>
+/\ turnEpoch = <<0, 0>>
+/\ unitOpen = FALSE
+/\ windows = <<<<>>, <<>>>>
+/\ unit = 0
+/\ turnState = <<"Open", "Unused">>
+/\ played = <<<<>>, <<>>>>
+/\ part = 0
+/\ conditionQ = <<>>
+/\ turn = 1
+/\ produced = <<0, 0>>
+/\ acousticQ = <<>>
+
+State 2: <BeginUnit line 103, col 5 to line 111, col 81 of module StreamingBoundaries>
+/\ phase = "Speaking"
+/\ epoch = 0
+/\ eosSeen = FALSE
+/\ buffer = <<>>
+/\ pcmQ = <<>>
+/\ turnEpoch = <<0, 0>>
+/\ unitOpen = TRUE
+/\ windows = <<<<>>, <<>>>>
+/\ unit = 1
+/\ turnState = <<"Open", "Unused">>
+/\ played = <<<<>>, <<>>>>
+/\ part = 0
+/\ conditionQ = <<>>
+/\ turn = 1
+/\ produced = <<0, 0>>
+/\ acousticQ = <<>>
+
+State 3: <SubmitCondition line 114, col 5 to line 125, col 81 of module StreamingBoundaries>
+/\ phase = "Speaking"
+/\ epoch = 0
+/\ eosSeen = FALSE
+/\ buffer = <<>>
+/\ pcmQ = <<>>
+/\ turnEpoch = <<0, 0>>
+/\ unitOpen = TRUE
+/\ windows = <<<<>>, <<>>>>
+/\ unit = 1
+/\ turnState = <<"Open", "Unused">>
+/\ played = <<<<>>, <<>>>>
+/\ part = 1
+/\ conditionQ = << [ kind |-> "condition",
+     turn |-> 1,
+     epoch |-> 0,
+     unit |-> 1,
+     part |-> 1,
+     count |-> 1 ] >>
+/\ turn = 1
+/\ produced = <<0, 0>>
+/\ acousticQ = <<>>
+
+State 4: <SubmitCondition line 114, col 5 to line 125, col 81 of module StreamingBoundaries>
+/\ phase = "Speaking"
+/\ epoch = 0
+/\ eosSeen = FALSE
+/\ buffer = <<>>
+/\ pcmQ = <<>>
+/\ turnEpoch = <<0, 0>>
+/\ unitOpen = TRUE
+/\ windows = <<<<>>, <<>>>>
+/\ unit = 1
+/\ turnState = <<"Open", "Unused">>
+/\ played = <<<<>>, <<>>>>
+/\ part = 2
+/\ conditionQ = << [ kind |-> "condition",
+     turn |-> 1,
+     epoch |-> 0,
+     unit |-> 1,
+     part |-> 1,
+     count |-> 1 ],
+   [ kind |-> "condition",
+     turn |-> 1,
+     epoch |-> 0,
+     unit |-> 1,
+     part |-> 2,
+     count |-> 2 ] >>
+/\ turn = 1
+/\ produced = <<0, 0>>
+/\ acousticQ = <<>>
+
+State 5: <SynthesizeCondition line 159, col 5 to line 172, col 66 of module StreamingBoundaries>
+/\ phase = "Speaking"
+/\ epoch = 0
+/\ eosSeen = FALSE
+/\ buffer = <<>>
+/\ pcmQ = <<>>
+/\ turnEpoch = <<0, 0>>
+/\ unitOpen = TRUE
+/\ windows = <<<<>>, <<>>>>
+/\ unit = 1
+/\ turnState = <<"Open", "Unused">>
+/\ played = <<<<>>, <<>>>>
+/\ part = 2
+/\ conditionQ = << [ kind |-> "condition",
+     turn |-> 1,
+     epoch |-> 0,
+     unit |-> 1,
+     part |-> 2,
+     count |-> 2 ] >>
+/\ turn = 1
+/\ produced = <<1, 0>>
+/\ acousticQ = << [tokens |-> <<1>>, kind |-> "data", turn |-> 1, epoch |-> 0],
+   [tokens |-> <<>>, kind |-> "chunk_end", turn |-> 1, epoch |-> 0] >>
+
+State 6: <SynthesizeCondition line 159, col 5 to line 172, col 66 of module StreamingBoundaries>
+/\ phase = "Speaking"
+/\ epoch = 0
+/\ eosSeen = FALSE
+/\ buffer = <<>>
+/\ pcmQ = <<>>
+/\ turnEpoch = <<0, 0>>
+/\ unitOpen = TRUE
+/\ windows = <<<<>>, <<>>>>
+/\ unit = 1
+/\ turnState = <<"Open", "Unused">>
+/\ played = <<<<>>, <<>>>>
+/\ part = 2
+/\ conditionQ = <<>>
+/\ turn = 1
+/\ produced = <<3, 0>>
+/\ acousticQ = << [tokens |-> <<1>>, kind |-> "data", turn |-> 1, epoch |-> 0],
+   [tokens |-> <<>>, kind |-> "chunk_end", turn |-> 1, epoch |-> 0],
+   [tokens |-> <<2, 3>>, kind |-> "data", turn |-> 1, epoch |-> 0],
+   [tokens |-> <<>>, kind |-> "chunk_end", turn |-> 1, epoch |-> 0] >>
+
+State 7: <TakeAudioData line 187, col 5 to line 192, col 80 of module StreamingBoundaries>
+/\ phase = "Speaking"
+/\ epoch = 0
+/\ eosSeen = FALSE
+/\ buffer = <<1>>
+/\ pcmQ = <<>>
+/\ turnEpoch = <<0, 0>>
+/\ unitOpen = TRUE
+/\ windows = <<<<>>, <<>>>>
+/\ unit = 1
+/\ turnState = <<"Open", "Unused">>
+/\ played = <<<<>>, <<>>>>
+/\ part = 2
+/\ conditionQ = <<>>
+/\ turn = 1
+/\ produced = <<3, 0>>
+/\ acousticQ = << [tokens |-> <<>>, kind |-> "chunk_end", turn |-> 1, epoch |-> 0],
+   [tokens |-> <<2, 3>>, kind |-> "data", turn |-> 1, epoch |-> 0],
+   [tokens |-> <<>>, kind |-> "chunk_end", turn |-> 1, epoch |-> 0] >>
+
+State 8: <TakeChunkEnd line 195, col 5 to line 201, col 34 of module StreamingBoundaries>
+/\ phase = "Speaking"
+/\ epoch = 0
+/\ eosSeen = FALSE
+/\ buffer = <<1>>
+/\ pcmQ = <<>>
+/\ turnEpoch = <<0, 0>>
+/\ unitOpen = TRUE
+/\ windows = <<<<>>, <<>>>>
+/\ unit = 1
+/\ turnState = <<"Open", "Unused">>
+/\ played = <<<<>>, <<>>>>
+/\ part = 2
+/\ conditionQ = <<>>
+/\ turn = 1
+/\ produced = <<3, 0>>
+/\ acousticQ = << [tokens |-> <<2, 3>>, kind |-> "data", turn |-> 1, epoch |-> 0],
+   [tokens |-> <<>>, kind |-> "chunk_end", turn |-> 1, epoch |-> 0] >>
+
+State 9: <TakeAudioData line 187, col 5 to line 192, col 80 of module StreamingBoundaries>
+/\ phase = "Speaking"
+/\ epoch = 0
+/\ eosSeen = FALSE
+/\ buffer = <<1, 2, 3>>
+/\ pcmQ = <<>>
+/\ turnEpoch = <<0, 0>>
+/\ unitOpen = TRUE
+/\ windows = <<<<>>, <<>>>>
+/\ unit = 1
+/\ turnState = <<"Open", "Unused">>
+/\ played = <<<<>>, <<>>>>
+/\ part = 2
+/\ conditionQ = <<>>
+/\ turn = 1
+/\ produced = <<3, 0>>
+/\ acousticQ = <<[tokens |-> <<>>, kind |-> "chunk_end", turn |-> 1, epoch |-> 0]>>
+
+State 10: <EmitWindow line 212, col 5 to line 225, col 76 of module StreamingBoundaries>
+/\ phase = "Speaking"
+/\ epoch = 0
+/\ eosSeen = FALSE
+/\ buffer = <<3>>
+/\ pcmQ = << [ tokens |-> <<1, 2>>,
+     turn |-> 1,
+     epoch |-> 0,
+     final |-> FALSE,
+     number |-> 1 ] >>
+/\ turnEpoch = <<0, 0>>
+/\ unitOpen = TRUE
+/\ windows = <<<<[tokens |-> <<1, 2>>, final |-> FALSE]>>, <<>>>>
+/\ unit = 1
+/\ turnState = <<"Open", "Unused">>
+/\ played = <<<<>>, <<>>>>
+/\ part = 2
+/\ conditionQ = <<>>
+/\ turn = 1
+/\ produced = <<3, 0>>
+/\ acousticQ = <<[tokens |-> <<>>, kind |-> "chunk_end", turn |-> 1, epoch |-> 0]>>
+
+State 11: <Interrupt line 263, col 5 to line 274, col 81 of module StreamingBoundaries>
+/\ phase = "Listening"
+/\ epoch = 1
+/\ eosSeen = FALSE
+/\ buffer = <<>>
+/\ pcmQ = << [ tokens |-> <<1, 2>>,
+     turn |-> 1,
+     epoch |-> 0,
+     final |-> FALSE,
+     number |-> 1 ] >>
+/\ turnEpoch = <<0, 0>>
+/\ unitOpen = FALSE
+/\ windows = <<<<[tokens |-> <<1, 2>>, final |-> FALSE]>>, <<>>>>
+/\ unit = 1
+/\ turnState = <<"Cancelled", "Unused">>
+/\ played = <<<<>>, <<>>>>
+/\ part = 2
+/\ conditionQ = <<>>
+/\ turn = 1
+/\ produced = <<3, 0>>
+/\ acousticQ = <<>>
+
+State 12: <PlayCurrent line 244, col 5 to line 252, col 39 of module StreamingBoundaries>
+/\ phase = "Listening"
+/\ epoch = 1
+/\ eosSeen = FALSE
+/\ buffer = <<>>
+/\ pcmQ = <<>>
+/\ turnEpoch = <<0, 0>>
+/\ unitOpen = FALSE
+/\ windows = <<<<[tokens |-> <<1, 2>>, final |-> FALSE]>>, <<>>>>
+/\ unit = 1
+/\ turnState = <<"Cancelled", "Unused">>
+/\ played = << << [ tokens |-> <<1, 2>>,
+        final |-> FALSE,
+        number |-> 1,
+        emitEpoch |-> 0,
+        playEpoch |-> 1 ] >>,
+   <<>> >>
+/\ part = 2
+/\ conditionQ = <<>>
+/\ turn = 1
+/\ produced = <<3, 0>>
+/\ acousticQ = <<>>
+
+1158 states generated, 558 distinct states found, 138 states left on queue.
+The depth of the complete state graph search is 12.
+The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 5 and the 95th percentile is 3).
+Finished in 00s at (2026-12-02 20:05:20)

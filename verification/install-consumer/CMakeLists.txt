@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.20)
+project(omni_install_consumer LANGUAGES CXX)
+find_package(omni_runtime 0.1 CONFIG REQUIRED)
+add_executable(omni_install_consumer main.cpp)
+target_link_libraries(omni_install_consumer PRIVATE omni::runtime)

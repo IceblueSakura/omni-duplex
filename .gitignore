@@ -1,0 +1,14 @@
+# Build and temporary verification outputs
+/build/
+/verification/cpp-current/
+/formal/.tools/
+
+# direnv cache and optional host-local overrides
+/.direnv/
+/.envrc.local
+
+# Editor / Python / OS artifacts
+/compile_commands.json
+__pycache__/
+*.py[cod]
+.DS_Store

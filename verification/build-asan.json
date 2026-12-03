@@ -1,0 +1,39 @@
+{
+  "mode": "asan",
+  "passed": false,
+  "steps": [
+    {
+      "command": [
+        "/workspace/scratch/9077c3427eb7/build-tools/cmake-3.31.6/cmake/data/bin/cmake",
+        "-S",
+        "/workspace/scratch/9077c3427eb7/omni-duplex-runtime-cpp-v1",
+        "-B",
+        "/workspace/scratch/9077c3427eb7/cpp-build-asan",
+        "-DCMAKE_BUILD_TYPE=Debug",
+        "-DCMAKE_CXX_FLAGS=-Wall -Wextra -Wpedantic -Werror",
+        "-DOMNI_SANITIZER=address"
+      ],
+      "returncode": 0
+    },
+    {
+      "command": [
+        "/workspace/scratch/9077c3427eb7/build-tools/cmake-3.31.6/cmake/data/bin/cmake",
+        "--build",
+        "/workspace/scratch/9077c3427eb7/cpp-build-asan",
+        "--parallel",
+        "3"
+      ],
+      "returncode": 0
+    },
+    {
+      "command": [
+        "/workspace/scratch/9077c3427eb7/build-tools/cmake-3.31.6/cmake/data/bin/ctest",
+        "--test-dir",
+        "/workspace/scratch/9077c3427eb7/cpp-build-asan",
+        "--output-on-failure",
+        "-V"
+      ],
+      "returncode": 8
+    }
+  ]
+}

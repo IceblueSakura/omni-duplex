@@ -1,0 +1,1 @@
+REJECT: malformed trace/config: line 1: state.jobs: expected fields ['$set'], found list

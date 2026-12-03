@@ -1,0 +1,156 @@
+# Omni Duplex Runtime
+
+**Omni Duplex Runtime** 是全双工多模态语音/视频交互系统的控制协议内核与形式化规约仓库，面向 [`llama.cpp-omni`](https://github.com/tc-mb/llama.cpp-omni)（MiniCPM-o 4.5 等模型）的底层运行调度需求而设计。
+
+项目当前已落地 **C++20 纯控制状态机（`omni::runtime`）**、**确定性测试后端（`ManualBackend`）**、**三份可执行的 TLA+ 协议规约**，以及将 C++ 真实运行快照回放至规约校验器的自动化闭环；模型权重加载、张量推理、设备同步与实时音频播放作为后续接入层推进。
+
+---
+
+## 控制结构与核心设计
+
+`omni::Runtime` 由单一控制线程串行拥有。外部事件提交后，内核先检查前置条件，在私有候选副本上执行状态转移并完成 13 项安全检查，再通过一次 `noexcept swap` 原子提交状态，并返回需要外部执行的 `Effect` 列表。状态机内部不直接调用后端、不分配设备显存，也不做文件或音频 I/O。
+
+```mermaid
+flowchart LR
+    E["外部事件 / 后端完成通知"] --> R["Runtime::apply（单控制线程）"]
+    R --> V["前置条件检查 + 13 项安全校验"]
+    V -- "通过：noexcept swap" --> S["提交新 Snapshot"]
+    V -- "拒绝：状态不变" --> X["Blocked / Invalid / WrongThread"]
+    S --> F["输出 Effect 列表"]
+    F --> B["BackendPort / 音频播放层"]
+    B --> E
+    S -. "NDJSON 快照" .-> T["TLA+ 轨迹校验（TLC）"]
+```
+
+状态被刻意拆分为三个彼此独立的维度，避免“用户打断”与“设备资源释放”混为一谈：
+
+| 状态维度 | 记录内容 | 关键规则 |
+|---|---|---|
+| 生命周期（`life`） | 当前会话是否可接纳输入、调度计算或正在收尾 | `Uninit` → `Active` ⇄ `Draining` → `Suspended`；关闭经过 `Closing`，终态为 `Closed` / `Failed` / `Quarantined` |
+| 输入记录表（`input`） | 已接纳输入处理到哪一步 | `Queued → Encoding → Encoded → LLM → Done`（关闭或故障可结算为 `Aborted`）；打断不会抹掉已接纳输入 |
+| 输出代次与槽位租约（`epoch` / `slot_lease` / `jobs`） | 输出是否有效，以及设备任务是否仍在引用资源 | 打断只递增输出代次 `epoch` 并使旧输出失效；槽位即使标记为 `Retiring`，也必须等 `jobs` 引用归零后才能回收 |
+
+---
+
+## 文档导航
+
+| 文档 | 内容说明 |
+|---|---|
+| [架构总览](docs/architecture.md) | 为什么需要显式控制内核、四个典型并发竞态问题、七大核心标识分工与单线程原子提交模型 |
+| [三方协议对齐](docs/protocol-alignment.md) | C++20 内核、三份 TLA+ 规约与 `llama.cpp-omni`（`7bee433`）在流式边界、打断、资源回收和 KV 重放上的逐项对齐 |
+| [后端接入契约](docs/backend-contract.md) | `BackendPort` 实现要求、任务身份校验、提交/完成语义、故障上报顺序、数据所有权与隔离态边界 |
+| [代码与规约映射](docs/spec-mapping.md) | C++ 数据结构、24 个事件、5 类 `Effect`、快照序列化格式与 `OmniDuplexRuntime.tla` 的一一对应关系 |
+| [构建与验证记录](docs/verification.md) | macOS（Apple Clang + Metal 宿主机）与 Linux（GCC）上的全量测试、TLA+ 轨迹重放、模型检查及消费方验证结果 |
+| [形式化规约说明](formal/README.md) | 三份 TLA+ 规约（主运行时、KV 交错恢复、流式边界）、故障注入自检与独立运行方式 |
+
+---
+
+## 快速开始
+
+### 方式一：使用 Nix Flake + `direnv`（推荐）
+
+仓库根目录已提供 [flake.nix](flake.nix) 与 [.envrc](.envrc)，在 macOS（保留 Apple Clang 与 Xcode SDK）和 Linux 上自动准备 CMake、Ninja、GNU Make、`clang-tools`、Python 3、OpenJDK 21 及固定版本的 `tla2tools.jar`（通过 `TLA2TOOLS_JAR` 导出）：
+
+```bash
+direnv allow
+```
+
+授权后进入目录即可直接构建、测试与执行 TLA+ 校验，无需手动下载 Java 或 TLC JAR。
+
+### 方式二：手动配置 CMake
+
+纯 C++ 构建与测试仅需支持 C++20 的编译器和 CMake 3.20+：
+
+```bash
+cmake --preset debug
+cmake --build --preset debug --parallel
+ctest --preset debug --output-on-failure
+
+# 运行单个场景并导出每步完整快照
+./build/debug/omni_runtime_demo \
+  --scenario interrupt_render \
+  --trace build/traces/interrupt_render.ndjson
+```
+
+同样提供 `release` 与 `asan` 预设，以及 `-DOMNI_SANITIZER=thread`（TSan）配置。如需在无 Nix 环境下单独运行 TLA+ 校验，可先下载固定版本的 TLC 工具包：
+
+```bash
+python3 formal/scripts/download_tlc.py
+```
+
+### 运行完整验证
+
+```bash
+# 1. C++ -> TLA+ 严格轨迹重放（默认运行全部 11 个场景）
+python3 scripts/verify_cpp_traces.py \
+  --binary build/debug/omni_runtime_demo \
+  --output verification/cpp-current/debug
+
+# 2. TLA+ 规约模型检查与 9 项故障注入自检（共 17 项）
+python3 formal/scripts/check_models.py \
+  --mutations \
+  --output verification/cpp-current/formal-models
+```
+
+---
+
+## C++ 核心接口与接入概览
+
+公开头文件位于 [include/omni/](include/omni/)，核心控制面仅包含 4 个操作：
+
+```cpp
+omni::Runtime runtime(config);
+auto result = runtime.apply(omni::events::InitSystem{});
+auto snapshot = runtime.snapshot();
+auto permitted = runtime.enabled_events();
+auto validation = runtime.validate();
+```
+
+- `apply()` 返回 `Applied`、`Stuttered`、`Blocked`、`Invalid`、`WrongThread` 或 `InvariantViolation`。只有 `Applied` 会更新状态并产生外部 `Effect`；其余返回均保持原状态不变。
+- `enabled_events()` 用于查询当前协议前置条件允许哪些事件，**不能**把列出的 `Complete*` 当作任务已经完成；真实完成事件必须来自后端在完成全部异步计算与内存同步后的真实通知。
+
+调用层需要消费以下五类 `Effect`：
+
+| `Effect` | 外部调用层职责 |
+|---|---|
+| `SubmitJob` | 按完整 `JobToken` 提交后端任务；不能静默丢弃或重复提交同一物理任务 |
+| `JobRetired` | 确认对应任务的安全完成事件已被内核接纳，可清理适配器侧记录 |
+| `CancelEpoch` | 通知外部将旧输出代次标为取消；**不可据此立即释放仍在运行中的设备资源** |
+| `AudioAccepted` | 音频播放提交点放行，可将 PCM 块交给后续音频播放层 |
+| `AudioDropped` | 丢弃在出队后、播放提交前因打断或关闭而失效的音频描述符 |
+
+### 作为 CMake 依赖库集成
+
+项目支持通过 `add_subdirectory(...)` 直接引入，或安装后以 `find_package` 使用：
+
+```bash
+cmake --install build/release --prefix /your/install/prefix
+```
+
+```cmake
+find_package(omni_runtime 0.1 CONFIG REQUIRED)
+target_link_libraries(your_target PRIVATE omni::runtime)
+```
+
+---
+
+## 目录结构
+
+| 路径 | 职责 |
+|---|---|
+| [include/omni/](include/omni/)、[src/](src/) | C++20 控制内核、快照序列化、手动测试后端 |
+| [examples/](examples/)、[tests/](tests/) | 11 个协议场景演示驱动、`runtime_tests` 与 `adapter_tests` |
+| [docs/](docs/) | 架构、协议对齐、后端契约、规约映射与验证文档 |
+| [formal/](formal/) | 3 份 TLA+ 规约、配置矩阵、严格轨迹校验脚本与静态模型检查基线 |
+| [scripts/](scripts/) | C++ 真实执行轨迹的批量生成与 TLA+ 回归脚本 |
+| [verification/](verification/) | 可复核的 C++ 轨迹基线、独立安装消费方测试与构建日志 |
+
+---
+
+## 当前状态与后续路线
+
+- **已就绪**：单会话控制状态机（`OmniDuplexRuntime.tla` 的 C++20 落地震荡验证）、`ManualBackend` 测试替身、11 场景 C++ → TLA+ 严格重放、17 项 TLA+ 模型/故障注入自检、macOS 与 Linux 双平台验证基线。
+- **下一步推进**：
+  1. 封装 `llama.cpp-omni`（基线 `7bee433`）实现真实 `BackendPort`，接入跨线程完成投递队列（mailbox）、Metal/CoreML 同步栅栏与真实张量/PCM 生命周期管理。
+  2. 将 [StreamingBoundaries.tla](formal/specs/StreamingBoundaries.tla) 的多 chunk / 自然 Listen 有序收尾 / 25+3 滑动窗口规则与 [KvInterleave.tla](formal/specs/KvInterleave.tla) 的输入保留和重放策略落入 C++ 适配器。
+  3. 扩展长会话输入编号与记录表回收策略，隔离实时音频回调函数（如 CoreAudio）与主控制状态机。

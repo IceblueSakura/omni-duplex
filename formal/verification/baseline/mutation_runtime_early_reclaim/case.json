@@ -1,0 +1,43 @@
+{
+  "name": "mutation_runtime_early_reclaim",
+  "kind": "mutation",
+  "model": "OmniDuplexRuntime",
+  "source_config": "OmniDuplexRuntime.cfg",
+  "module_sha256": "71d49940501c558bb4209785771fb8ace24ab1ba2491dfacc347505c88330ffb",
+  "config_sha256": "a315026c0acf86e88081e9a4245c46df410ef41d1d050ed9044cd0b0b4c35479",
+  "expected_invariant": "LeaseSafety",
+  "description": "Permit reclamation while a device job still references the slot.",
+  "log": "mutation_runtime_early_reclaim/tlc.log",
+  "timeout_seconds": 120.0,
+  "command_template": [
+    "java",
+    "-Xmx768m",
+    "-XX:+UseParallelGC",
+    "-cp",
+    "<TLA2TOOLS_JAR>",
+    "tlc2.TLC",
+    "-workers",
+    "1",
+    "-seed",
+    "1",
+    "-fp",
+    "0",
+    "-metadir",
+    "states",
+    "-config",
+    "OmniDuplexRuntime.cfg",
+    "OmniDuplexRuntime.tla"
+  ],
+  "generated": 117,
+  "distinct": 80,
+  "remaining": 26,
+  "depth": 8,
+  "tlc_version": "2.19 of 08 August 2024 (rev: 5a47802)",
+  "exit_code": 12,
+  "timed_out": false,
+  "elapsed_seconds": 0.868,
+  "violated_invariants": [
+    "LeaseSafety"
+  ],
+  "status": "passed"
+}

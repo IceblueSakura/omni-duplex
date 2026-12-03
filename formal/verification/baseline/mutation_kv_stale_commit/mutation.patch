@@ -1,0 +1,20 @@
+--- original/KvInterleave.tla
++++ mutated/KvInterleave.tla
+@@ -127,7 +127,7 @@
+ FinishJob ==
+     /\ job.active
+     /\ LET canCommit == /\ recovery = "Ready"
+-                        /\ job.revision = revision
++                        /\ TRUE
+                         /\ job.event \in SeqSet(ledger)
+                         /\ job.event \notin applied
+        IN /\ applied' = IF canCommit THEN applied \cup {job.event} ELSE applied
+@@ -188,7 +188,7 @@
+ 
+ Replay ==
+     /\ recovery = "Recovering"
+-    /\ ~job.active
++    /\ TRUE
+     /\ kv' = ExpectedKv
+     /\ recovery' = "Ready"
+     /\ UNCHANGED <<scenario, nextEvent, eventKind, ledger, acceptedInputs,

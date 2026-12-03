@@ -1,0 +1,43 @@
+{
+  "name": "mutation_kv_prefix_loss",
+  "kind": "mutation",
+  "model": "KvInterleave",
+  "source_config": "KvInterleave_extended.cfg",
+  "module_sha256": "f577da0c91cf41527f637fb8f9bf2123f4727b1039db4aa80b0d4e4179c1a175",
+  "config_sha256": "8343f2b156f662553381b10c9ce6650f4910ba4365f6ebc3e5281611afdeed8b",
+  "expected_invariant": "SystemPrefixPreserved",
+  "description": "Omit the protected system prefix when rebuilding KV.",
+  "log": "mutation_kv_prefix_loss/tlc.log",
+  "timeout_seconds": 120.0,
+  "command_template": [
+    "java",
+    "-Xmx768m",
+    "-XX:+UseParallelGC",
+    "-cp",
+    "<TLA2TOOLS_JAR>",
+    "tlc2.TLC",
+    "-workers",
+    "1",
+    "-seed",
+    "1",
+    "-fp",
+    "0",
+    "-metadir",
+    "states",
+    "-config",
+    "KvInterleave.cfg",
+    "KvInterleave.tla"
+  ],
+  "generated": 45,
+  "distinct": 39,
+  "remaining": 26,
+  "depth": 4,
+  "tlc_version": "2.19 of 08 August 2024 (rev: 5a47802)",
+  "exit_code": 12,
+  "timed_out": false,
+  "elapsed_seconds": 0.867,
+  "violated_invariants": [
+    "SystemPrefixPreserved"
+  ],
+  "status": "passed"
+}

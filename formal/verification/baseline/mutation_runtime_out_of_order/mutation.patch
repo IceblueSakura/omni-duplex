@@ -1,0 +1,12 @@
+--- original/OmniDuplexRuntime.tla
++++ mutated/OmniDuplexRuntime.tla
+@@ -197,9 +197,6 @@
+     /\ Len(s.audioQ) < AudioCapacity
+     /\ \E f \in Inputs :
+         /\ s.chunk[f] = "Ready" /\ s.chunkEpoch[f] = s.epoch
+-        /\ \A earlier \in 1..(f-1) :
+-              s.chunkEpoch[earlier] = s.epoch =>
+-              s.chunk[earlier] \notin {"Hidden", "TTS", "Tokens", "T2W", "Ready"}
+         /\ LET p == OwnerSlot(f)
+            IN /\ s' = [s EXCEPT !.chunk[f] = "Queued", !.audioQ = Append(@, f),
+                         !.slotState[p] = "Retiring",

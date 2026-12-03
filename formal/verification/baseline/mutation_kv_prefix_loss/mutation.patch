@@ -1,0 +1,11 @@
+--- original/KvInterleave.tla
++++ mutated/KvInterleave.tla
+@@ -189,7 +189,7 @@
+ Replay ==
+     /\ recovery = "Recovering"
+     /\ ~job.active
+-    /\ kv' = ExpectedKv
++    /\ kv' = Tail(ExpectedKv)
+     /\ recovery' = "Ready"
+     /\ UNCHANGED <<scenario, nextEvent, eventKind, ledger, acceptedInputs,
+                    acknowledgedOutputs, cancelledOutputs, applied, forgotten,

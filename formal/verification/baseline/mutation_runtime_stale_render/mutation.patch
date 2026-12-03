@@ -1,0 +1,12 @@
+--- original/OmniDuplexRuntime.tla
++++ mutated/OmniDuplexRuntime.tla
+@@ -229,8 +229,7 @@
+     /\ s.life # "Quarantined"
+     /\ s.renderPending # 0
+     /\ LET f == s.renderPending
+-           live == s.life = "Active" /\ s.chunkEpoch[f] = s.epoch
+-                   /\ s.chunk[f] = "RenderPending"
++           live == s.life = "Active"
+        IN /\ s' = [s EXCEPT !.renderPending = 0,
+                     !.chunk[f] = IF live THEN "Rendered" ELSE "Cancelled",
+                     !.rendered = IF live THEN Append(@, [id |-> f,
