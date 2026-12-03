@@ -14,6 +14,7 @@ enum class SubmitStatus { Accepted, CapacityExceeded, Duplicate, WrongRuntime, I
 struct BackendCompletion {
     JobToken token;
     Decision decision = Decision::Listen; // Meaningful only for an LLM job.
+    bool has_pcm = true; // T2W can safely finish before a full PCM window is available.
 };
 
 Event completion_event(const BackendCompletion& completion);

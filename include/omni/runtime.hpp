@@ -35,11 +35,11 @@ enum class Life { Uninit, Active, Draining, Suspended, Closing, Closed, Failed, 
 enum class Phase { Listening, Speaking };
 enum class Stage { Encode, LLM, TTS, T2W };
 enum class InputState { Absent, Queued, Encoding, Encoded, LLM, Done, Aborted };
-enum class ChunkState { None, Hidden, TTS, Tokens, T2W, Ready, Queued, RenderPending, Rendered, Cancelled };
+enum class ChunkState { None, Hidden, TTS, Tokens, T2W, Ready, Queued, RenderPending, Rendered, Cancelled, Buffered };
 enum class SlotState { Free, LLM, Hidden, TTS, Tokens, T2W, Ready, Retiring };
 enum class StopReason { None, Close, Fault };
-enum class Decision { Speak, Listen };
-enum class Detail { None, Speak, Listen, Accept, Drop };
+enum class Decision { Speak, Listen, ListenWithTail };
+enum class Detail { None, Speak, Listen, Accept, Drop, ListenWithTail, Buffered };
 enum class ActionKind {
     Init, InitSystem, AdmitInput, StartEncode, StartLlm, StartTts, StartT2w,
     CompleteEncode, CompleteLlm, CompleteTts, CompleteT2w, PublishAudio,
@@ -138,7 +138,7 @@ struct StartT2w {};
 struct CompleteEncode { JobToken token; };
 struct CompleteLlm { JobToken token; Decision decision = Decision::Listen; };
 struct CompleteTts { JobToken token; };
-struct CompleteT2w { JobToken token; };
+struct CompleteT2w { JobToken token; bool has_pcm = true; };
 struct PublishAudio { Id id = 0; };
 struct ReclaimSlot { Id slot = 0; };
 struct BeginRender {};

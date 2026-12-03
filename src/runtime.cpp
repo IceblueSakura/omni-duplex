@@ -44,7 +44,7 @@ std::string_view to_string(ChunkState value) noexcept {
         OMNI_ENUM_CASE(None); OMNI_ENUM_CASE(Hidden); OMNI_ENUM_CASE(TTS);
         OMNI_ENUM_CASE(Tokens); OMNI_ENUM_CASE(T2W); OMNI_ENUM_CASE(Ready);
         OMNI_ENUM_CASE(Queued); OMNI_ENUM_CASE(RenderPending);
-        OMNI_ENUM_CASE(Rendered); OMNI_ENUM_CASE(Cancelled);
+        OMNI_ENUM_CASE(Rendered); OMNI_ENUM_CASE(Cancelled); OMNI_ENUM_CASE(Buffered);
     }
     return "<invalid>";
 }
@@ -64,7 +64,7 @@ std::string_view to_string(StopReason value) noexcept {
 }
 std::string_view to_string(Decision value) noexcept {
     using E = Decision;
-    switch (value) { OMNI_ENUM_CASE(Speak); OMNI_ENUM_CASE(Listen); }
+    switch (value) { OMNI_ENUM_CASE(Speak); OMNI_ENUM_CASE(Listen); OMNI_ENUM_CASE(ListenWithTail); }
     return "<invalid>";
 }
 std::string_view to_string(Detail value) noexcept {
@@ -72,6 +72,7 @@ std::string_view to_string(Detail value) noexcept {
     switch (value) {
         case E::None: return "";
         OMNI_ENUM_CASE(Speak); OMNI_ENUM_CASE(Listen); OMNI_ENUM_CASE(Accept); OMNI_ENUM_CASE(Drop);
+        OMNI_ENUM_CASE(ListenWithTail); OMNI_ENUM_CASE(Buffered);
     }
     return "<invalid>";
 }
@@ -268,8 +269,8 @@ Guard check_event(const State& s, const Config& c, RuntimeId runtime_id, const E
         },
         [&](const events::CompleteEncode& e) { return check_completion(s, runtime_id, e.token, Stage::Encode); },
         [&](const events::CompleteLlm& e) -> Guard {
-            if (e.decision != Decision::Speak && e.decision != Decision::Listen)
-                return invalid("LLM decision must be Speak or Listen");
+            if (e.decision != Decision::Speak && e.decision != Decision::Listen && e.decision != Decision::ListenWithTail)
+                return invalid("unknown LLM decision");
             return check_completion(s, runtime_id, e.token, Stage::LLM);
         },
         [&](const events::CompleteTts& e) { return check_completion(s, runtime_id, e.token, Stage::TTS); },
@@ -429,7 +430,7 @@ void reduce(Snapshot& next, RuntimeId runtime_id, const Event& event, std::vecto
         [&](const events::CompleteLlm& e) {
             const Job& job = e.token.job;
             const bool live = s.life == Life::Active && job.epoch == s.epoch;
-            const bool emit = live && e.decision == Decision::Speak;
+            const bool emit = live && e.decision != Decision::Listen;
             const bool closing = s.life == Life::Closing;
             retire(e.token);
             s.input[index(job.id)] = closing ? InputState::Aborted : InputState::Done;
@@ -438,7 +439,8 @@ void reduce(Snapshot& next, RuntimeId runtime_id, const Event& event, std::vecto
             s.chunk_epoch[index(job.id)] = emit ? job.epoch : 0;
             s.slot_state[index(job.slot)] = emit ? SlotState::Hidden : SlotState::Retiring;
             if (live) s.phase = e.decision == Decision::Speak ? Phase::Speaking : Phase::Listening;
-            record(ActionKind::CompleteLlm, job.id, e.decision == Decision::Speak ? Detail::Speak : Detail::Listen);
+            record(ActionKind::CompleteLlm, job.id, e.decision == Decision::Speak ? Detail::Speak :
+                   e.decision == Decision::Listen ? Detail::Listen : Detail::ListenWithTail);
         },
         [&](const events::CompleteTts& e) {
             const Job& job = e.token.job;
@@ -451,10 +453,12 @@ void reduce(Snapshot& next, RuntimeId runtime_id, const Event& event, std::vecto
         [&](const events::CompleteT2w& e) {
             const Job& job = e.token.job;
             const bool live = s.life == Life::Active && job.epoch == s.epoch;
+            const bool ready = live && e.has_pcm;
             retire(e.token);
-            s.chunk[index(job.id)] = live ? ChunkState::Ready : ChunkState::Cancelled;
-            s.slot_state[index(job.slot)] = live ? SlotState::Ready : SlotState::Retiring;
-            record(ActionKind::CompleteT2w, job.id);
+            s.chunk[index(job.id)] = !live ? ChunkState::Cancelled : ready ? ChunkState::Ready : ChunkState::Buffered;
+            if (live && !ready) s.chunk_epoch[index(job.id)] = 0;
+            s.slot_state[index(job.slot)] = ready ? SlotState::Ready : SlotState::Retiring;
+            record(ActionKind::CompleteT2w, job.id, e.has_pcm ? Detail::None : Detail::Buffered);
         },
         [&](events::PublishAudio e) {
             const Id slot = owner_slot(s, e.id);
@@ -599,6 +603,9 @@ ValidationResult validate_snapshot(const Snapshot& snapshot, const Config& confi
                 fail("LeaseSafety", "one input owns multiple intermediate slots");
     }
     for (std::size_t i = 0; i < s.chunk.size(); ++i) {
+        if (s.chunk[i] == ChunkState::Buffered && (s.chunk_epoch[i] != 0 ||
+            std::any_of(s.published.begin(), s.published.end(), [i](const Publication& p) { return p.id == i + 1; })))
+            fail("BufferedIsNotPublishable", "a no-PCM completion retained a publication identity");
         if (!owns_slot(s.chunk[i])) continue;
         const Id slot = owner_slot(s, static_cast<Id>(i) + 1);
         if (slot == 0 || s.slot_state[index(slot)] != corresponding_slot(s.chunk[i]))
@@ -694,9 +701,13 @@ std::vector<Event> Runtime::enabled_events() const {
             case Stage::LLM:
                 candidates.emplace_back(events::CompleteLlm{token, Decision::Speak});
                 candidates.emplace_back(events::CompleteLlm{token, Decision::Listen});
+                candidates.emplace_back(events::CompleteLlm{token, Decision::ListenWithTail});
                 break;
             case Stage::TTS: candidates.emplace_back(events::CompleteTts{token}); break;
-            case Stage::T2W: candidates.emplace_back(events::CompleteT2w{token}); break;
+            case Stage::T2W:
+                candidates.emplace_back(events::CompleteT2w{token});
+                candidates.emplace_back(events::CompleteT2w{token, false});
+                break;
         }
     }
     for (Id id = 1; id <= config_.num_inputs; ++id) candidates.emplace_back(events::PublishAudio{id});

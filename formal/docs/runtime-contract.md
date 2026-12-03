@@ -10,7 +10,7 @@
 
 - **生命周期（`life`）**：`Uninit → Active ⇄ Draining → Suspended`，关闭经过 `Closing`，终态为 `Closed`、`Failed` 或 `Quarantined`（设备工作无法证明结束时隔离资源）。
 - **交互状态（`phase`）**：`Listening` 或 `Speaking`，仅反映最近一次有效模型决策，不代表设备空闲或允许回收内存。
-- **输入记录表（`input`）与输出代次（`epoch`）**：已接纳输入沿 `Queued → Encoding → Encoded → LLM → Done`（关闭/故障转 `Aborted`）推进；输出沿 `Hidden → TTS → Tokens → T2W → Ready → Queued → RenderPending → Rendered`（取消转 `Cancelled`）推进。
+- **输入记录表（`input`）与输出代次（`epoch`）**：已接纳输入沿 `Queued → Encoding → Encoded → LLM → Done`（关闭/故障转 `Aborted`）推进；有 PCM 的输出沿 `Hidden → TTS → Tokens → T2W → Ready → Queued → RenderPending → Rendered` 推进。任务安全完成但尚无 PCM 时结算为 `Buffered`；取消转 `Cancelled`。`ListenWithTail` 切为 `Listening` 并驱动同代次尾音，不修改 `epoch`。
 
 ---
 
@@ -39,6 +39,6 @@
 
 ## 4. 安全性与活性前提
 
-主规约定义了 13 项安全性检查（类型合法性、输入账本、单上下文拥有者、任务容量、提交门控、租约与引用安全、阶段所有权、音频队列有序性、禁止过期发布、禁止过期播放、有序至多一次播放、停止态排空、终态输入全部结算），以及 6 项活性性质（已接纳输入最终结算、在途输出最终播放或取消、租约最终归还或隔离、挂起与关闭最终收敛、有限场景最终终止）。
+主规约定义了 14 项安全性检查（类型合法性、输入账本、单上下文拥有者、任务容量、提交门控、租约与引用安全、阶段所有权、音频队列有序性、禁止过期发布、禁止过期播放、`Buffered` 不可发布、有序至多一次播放、停止态排空、终态输入全部结算），以及 6 项活性性质（已接纳输入最终结算、在途输出最终播放或以取消/无 PCM 结算、租约最终归还或隔离、挂起与关闭最终收敛、有限场景最终终止）。
 
 活性结论依赖于“调度器持续推进、正常后端最终回报完成、音频回调与回收持续运行、挂起会话最终允许恢复”等运行环境前提；具体硬件耗时与实时截止期不在逻辑规约范围内。

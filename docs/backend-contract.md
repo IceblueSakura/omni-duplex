@@ -2,6 +2,8 @@
 
 本文定义真实推理后端（`BackendPort` 实现）接入 `omni::Runtime` 时必须遵守的线程模型、任务身份、提交/完成语义、故障上报顺序与数据生命周期规则。各阶段的张量与边界约束同时受 [三方协议对齐](protocol-alignment.md) 与 [形式化规约](../formal/README.md) 约束。
 
+参考实现见 [`integrations/llama-cpp-omni/`](../integrations/llama-cpp-omni/)：原始 `JobToken` 随一次有界后台调用交回 owner，完成通过 `JobRetired` 结算；调度不委托给上游的 duplex session 或 worker。APM 使用上游同步读回，LLM/TTS 在返回前显式同步，Token2Wav 返回独立 host PCM。若已登记任务的安全完成无法确认，CLI 记录 `ReportFault` / `Quarantine` 后结束独立进程，不调用后端析构。它不是长期运行或设备恢复策略。
+
 ---
 
 ## 1. 单控制线程所有权
@@ -60,6 +62,8 @@
 
 仅仅获得结果指针、发出 GPU kernel launch 或刚发出取消请求，均不构成可上报完成的条件。即使输出已因打断（`epoch` 过期）而失效，旧任务在硬件结束后仍必须上报完成事件，以便内核安全撤销其 `jobs` 引用并释放槽位。
 
+流式模式下，`ListenWithTail` 允许自然进入监听时继续冲刷同代次的尾音；这既不是取消信号，也不创建新的输出代次。T2W 安全返回但尚未形成 PCM 时，以 `has_pcm = false` 回报，当前输入的媒体结果结算为 `Buffered`，余下 token 由适配器持有，不借用已归还的槽位。打断后的下一次波形任务从音色提示缓存重启，不冲刷或复用被取消的尾音。
+
 调用 `poll_completion()` 取出 `BackendCompletion` 后，必须保留该事件直至 `Runtime::apply(completion_event(...))` 成功或明确被判为 `Invalid`；若中途发生异常重试，不得因已出队而丢弃完成事件。
 
 ### 3.3 先上报故障，再回收完成
@@ -93,7 +97,7 @@
 ## 5. 音频提交、隔离终态与测试后端
 
 - **两步音频渲染**：`BeginRender` 仅从队列取出候选音频块，真正的软件接受点是 `CommitRender`。在两步之间发生打断或关闭时，`CommitRender` 会复查 `epoch` 与 `life`，将旧块拦截为 `AudioDropped`。
-- **隔离实时音频回调**：禁止把可能分配内存、加锁或写日志的 `Runtime` 直接放进 CoreAudio 等实时音频回调；控制线程只向回调暴露预分配、无锁的已接受 PCM 队列。已经送入操作系统或声卡硬件缓冲区的音频无法由状态机追溯撤回。
+- **隔离实时音频回调**：禁止把可能分配内存、加锁或写日志的 `Runtime` 直接放进 CoreAudio 等实时音频回调；控制线程与回调通过预分配的单生产者/单消费者 PCM 环交换数据。`CancelEpoch` 让播放回调跳过旧环内容，不由 producer 强占 consumer 正在读的区域。已经送入操作系统或声卡硬件缓冲区的音频无法追溯撤回。
 - **隔离终态不授予销毁许可**：`Quarantined` 表示无法确认硬件是否已停止访问资源。适配器必须让被隔离的推理上下文、输入缓冲与槽位底层存储继续存活，直到取得平台层面的安全销毁证据或进程退出。
 - **`ManualBackend` 测试契约**：[ManualBackend](../include/omni/manual_backend.hpp) 是单线程确定性测试替身，用于检验上层驱动与内核边界：
   - `notify_cancel()` 只记录观测到的新 `epoch`，**绝不清空** `pending` 或 `ready` 队列；

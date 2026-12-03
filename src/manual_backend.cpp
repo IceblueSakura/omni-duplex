@@ -11,7 +11,7 @@ Event completion_event(const BackendCompletion& completion) {
     case Stage::Encode: return events::CompleteEncode{completion.token};
     case Stage::LLM: return events::CompleteLlm{completion.token, completion.decision};
     case Stage::TTS: return events::CompleteTts{completion.token};
-    case Stage::T2W: return events::CompleteT2w{completion.token};
+    case Stage::T2W: return events::CompleteT2w{completion.token, completion.has_pcm};
     }
     throw std::invalid_argument("unknown backend completion stage");
 }
@@ -56,7 +56,7 @@ void ManualBackend::notify_cancel(Epoch new_epoch) noexcept {
 }
 
 bool ManualBackend::complete(const JobToken& token, Decision decision) {
-    if (decision != Decision::Listen && decision != Decision::Speak) return false;
+    if (decision != Decision::Listen && decision != Decision::Speak && decision != Decision::ListenWithTail) return false;
     const auto it = std::find(pending_.begin(), pending_.end(), token);
     if (it == pending_.end()) return false;
     // Enqueue first so any allocation failure leaves the original job pending.

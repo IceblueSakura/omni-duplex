@@ -279,7 +279,7 @@ def run(args):
         cfg = "INIT TraceInit\nNEXT TraceNext\nINVARIANTS\n    Safety\n    TraceNotComplete\nCHECK_DEADLOCK FALSE\nCONSTANTS\n"
         cfg += "".join(f"    {key} = {to_tla(params[key])}\n" for key in PARAMETERS)
         (work / "OmniTraceCheck.cfg").write_text(cfg, encoding="utf-8")
-        command = [java, "-XX:+UseParallelGC", "-Xmx512m", "-cp", str(jar),
+        command = [java, "-XX:+UseParallelGC", f"-Xmx{args.java_heap_mib}m", "-cp", str(jar),
                    "tlc2.TLC", "-tool", "-workers", "1", "-config", "OmniTraceCheck.cfg",
                    "OmniTraceCheck.tla"]
         try:
@@ -341,11 +341,15 @@ def main():
                         default=os.environ.get("TLA2TOOLS_JAR") or PROJECT / ".tools/tla2tools.jar")
     parser.add_argument("--spec-dir", type=Path, default=PROJECT / "specs")
     parser.add_argument("--timeout", type=float, default=60.0)
+    parser.add_argument("--java-heap-mib", type=int, default=512,
+                        help="TLC Java heap in MiB (increase for long traces with full snapshots)")
     parser.add_argument("--log", type=Path, help="save raw TLC output to this file")
     parser.add_argument("--verbose", action="store_true", help="print TLC output on rejection")
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be finite and positive")
+    if args.java_heap_mib <= 0:
+        parser.error("--java-heap-mib must be positive")
     try:
         return run(args)
     except (FormatError, json.JSONDecodeError, UnicodeError) as exc:

@@ -1,0 +1,42 @@
+find_package(Git REQUIRED)
+set(omni_upstream_revision 7bee43349f06c1ba979b1e36fb2a3e914ae24ab0)
+execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${OMNI_LLAMA_CPP_OMNI_SOURCE}" rev-parse HEAD
+    RESULT_VARIABLE git_result OUTPUT_VARIABLE upstream_head OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(NOT git_result EQUAL 0 OR NOT upstream_head STREQUAL omni_upstream_revision)
+    message(FATAL_ERROR "OMNI_LLAMA_CPP_OMNI_SOURCE must point to llama.cpp-omni at ${omni_upstream_revision} (found '${upstream_head}')")
+endif()
+
+set(LLAMA_BUILD_COMMON ON)
+set(LLAMA_BUILD_TOOLS ON)
+set(LLAMA_BUILD_SERVER OFF)
+set(LLAMA_BUILD_APP OFF)
+set(LLAMA_BUILD_UI OFF)
+set(LLAMA_BUILD_TESTS OFF)
+set(LLAMA_BUILD_EXAMPLES OFF)
+set(LLAMA_OPENSSL OFF)
+add_subdirectory("${OMNI_LLAMA_CPP_OMNI_SOURCE}" "${CMAKE_CURRENT_BINARY_DIR}/llama-cpp-omni" EXCLUDE_FROM_ALL)
+
+# Compile the pinned private synchronous entry points in their original TU.
+# This keeps the upstream checkout untouched and retains its target flags and links.
+set(bridge_dir "${PROJECT_SOURCE_DIR}/integrations/llama-cpp-omni")
+set(bridge_tu "${CMAKE_CURRENT_BINARY_DIR}/omni_staged_engine.cpp")
+include("${CMAKE_CURRENT_LIST_DIR}/staged-omni-source.cmake")
+file(CONFIGURE OUTPUT "${bridge_tu}" CONTENT
+    "#include \"@staged_omni_source@\"\n#include \"@bridge_dir@/engine.inc\"\n" @ONLY)
+get_target_property(upstream_sources omni SOURCES)
+list(FIND upstream_sources omni.cpp original_tu)
+if(original_tu EQUAL -1)
+    message(FATAL_ERROR "Pinned llama.cpp-omni target no longer contains omni.cpp")
+endif()
+list(REMOVE_AT upstream_sources ${original_tu})
+set_property(TARGET omni PROPERTY SOURCES ${upstream_sources} "${bridge_tu}")
+
+add_executable(omni_audio_run "${bridge_dir}/run.cpp" "${bridge_dir}/audio_device.cpp")
+target_link_libraries(omni_audio_run PRIVATE omni::runtime omni)
+if(APPLE)
+    find_library(OMNI_AUDIO_TOOLBOX AudioToolbox REQUIRED)
+    target_link_libraries(omni_audio_run PRIVATE "${OMNI_AUDIO_TOOLBOX}")
+    set(plist "${bridge_dir}/audio-info.plist")
+    target_link_options(omni_audio_run PRIVATE "LINKER:-sectcreate,__TEXT,__info_plist,${plist}")
+    set_property(TARGET omni_audio_run APPEND PROPERTY LINK_DEPENDS "${plist}")
+endif()

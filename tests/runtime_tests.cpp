@@ -655,12 +655,44 @@ void snapshot_validator_handles_malformed_shapes_and_early_free() {
     CHECK(runtime.snapshot().state.jobs[0] == llm.job); // Validation must be read-only.
 }
 
+void natural_listen_finishes_buffered_speech_without_cancelling_epoch() {
+    Runtime runtime(Config{});
+    step(runtime, ev::InitSystem{});
+    (void)hidden(runtime);
+    complete(runtime, start(runtime, Stage::TTS));
+    const auto buffered = start(runtime, Stage::T2W);
+    CHECK(only_effect<effects::JobRetired>(step(runtime, ev::CompleteT2w{buffered, false})).token == buffered);
+    CHECK(runtime.snapshot().state.chunk[0] == ChunkState::Buffered);
+    CHECK(runtime.snapshot().state.chunk_epoch[0] == 0);
+    reject(runtime, ev::PublishAudio{1});
+    step(runtime, ev::ReclaimSlot{buffered.job.slot});
+
+    step(runtime, ev::AdmitInput{});
+    complete(runtime, start(runtime, Stage::Encode));
+    const auto closing_llm = start(runtime, Stage::LLM);
+    CHECK(closing_llm.job.lease > buffered.job.lease);
+    complete(runtime, closing_llm, Decision::ListenWithTail);
+    CHECK(runtime.snapshot().state.phase == Phase::Listening);
+    CHECK(runtime.snapshot().state.epoch == buffered.job.epoch);
+    complete(runtime, start(runtime, Stage::TTS));
+    complete(runtime, start(runtime, Stage::T2W));
+    step(runtime, ev::PublishAudio{2});
+    step(runtime, ev::ReclaimSlot{closing_llm.job.slot});
+    step(runtime, ev::BeginRender{});
+    const auto tail = only_effect<effects::AudioAccepted>(step(runtime, ev::CommitRender{})).audio;
+    CHECK(tail.id == 2);
+    CHECK(tail.accepted_epoch == buffered.job.epoch);
+    step(runtime, ev::FinishScenario{});
+    step(runtime, ev::CompleteClose{});
+}
+
 } // namespace
 
 int main() {
     const std::vector<std::pair<const char*, std::function<void()>>> tests = {
         {"initial and terminal lifecycle", initial_and_terminal_lifecycle},
         {"pipeline identity and listen completion", pipeline_identity_and_listen_completion},
+        {"natural listen flushes buffered speech in the original epoch", natural_listen_finishes_buffered_speech_without_cancelling_epoch},
         {"input and job backpressure", input_and_job_capacity_do_not_drop_work},
         {"round robin ready-stage competition", round_robin_selects_ready_stages},
         {"ordered publication and bounded audio", publication_order_and_bounded_audio_queue},

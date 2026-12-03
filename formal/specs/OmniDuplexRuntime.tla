@@ -26,7 +26,7 @@ Lives == {"Uninit", "Active", "Draining", "Suspended", "Closing",
           "Closed", "Failed", "Quarantined"}
 InputStates == {"Absent", "Queued", "Encoding", "Encoded", "LLM", "Done", "Aborted"}
 ChunkStates == {"None", "Hidden", "TTS", "Tokens", "T2W", "Ready",
-                "Queued", "RenderPending", "Rendered", "Cancelled"}
+                "Queued", "RenderPending", "Rendered", "Cancelled", "Buffered"}
 LiveChunks == {"Hidden", "TTS", "Tokens", "T2W", "Ready", "Queued", "RenderPending"}
 SlotStates == {"Free", "LLM", "Hidden", "TTS", "Tokens", "T2W", "Ready", "Retiring"}
 TerminalLives == {"Closed", "Failed", "Quarantined"}
@@ -157,9 +157,9 @@ CompleteEncode ==
 
 CompleteLlm ==
     /\ s.life # "Quarantined"
-    /\ \E j \in JobsOf("LLM"), decision \in {"Speak", "Listen"} :
+    /\ \E j \in JobsOf("LLM"), decision \in {"Speak", "Listen", "ListenWithTail"} :
         LET live == s.life = "Active" /\ j.epoch = s.epoch
-            emit == live /\ decision = "Speak"
+            emit == live /\ decision # "Listen"
             closing == s.life = "Closing"
         IN /\ s' = [s EXCEPT !.jobs = @ \ {j},
                      !.input[j.id] = IF closing THEN "Aborted" ELSE "Done",
@@ -183,12 +183,14 @@ CompleteTts ==
 
 CompleteT2w ==
     /\ s.life # "Quarantined"
-    /\ \E j \in JobsOf("T2W") :
+    /\ \E j \in JobsOf("T2W"), hasPcm \in BOOLEAN :
         LET live == s.life = "Active" /\ j.epoch = s.epoch
+            ready == live /\ hasPcm
         IN /\ s' = [s EXCEPT !.jobs = @ \ {j},
-                     !.chunk[j.id] = IF live THEN "Ready" ELSE "Cancelled",
-                     !.slotState[j.slot] = IF live THEN "Ready" ELSE "Retiring"]
-           /\ evt' = Event("CompleteT2w", j.id, "")
+                     !.chunk[j.id] = IF ~live THEN "Cancelled" ELSE IF ready THEN "Ready" ELSE "Buffered",
+                     !.chunkEpoch[j.id] = IF live /\ ~ready THEN 0 ELSE @,
+                     !.slotState[j.slot] = IF ready THEN "Ready" ELSE "Retiring"]
+           /\ evt' = Event("CompleteT2w", j.id, IF hasPcm THEN "" ELSE "Buffered")
 
 \* Publish transfers PCM to independently-owned, bounded audio storage. The
 \* retired slot represents intermediate GPU resources, NOT an aliased PCM buffer.
@@ -377,6 +379,9 @@ NoStalePublication == \A i \in 1..Len(s.published) :
     s.published[i].producedEpoch = s.published[i].acceptedEpoch
 NoStaleRender == \A i \in 1..Len(s.rendered) :
     s.rendered[i].producedEpoch = s.rendered[i].acceptedEpoch
+BufferedIsNotPublishable == \A f \in Inputs : s.chunk[f] = "Buffered" =>
+    /\ s.chunkEpoch[f] = 0
+    /\ \A i \in 1..Len(s.published) : s.published[i].id # f
 OrderedExactlyOnceRender ==
     /\ \A i, j \in 1..Len(s.rendered) : i < j => s.rendered[i].id < s.rendered[j].id
     /\ \A i \in 1..Len(s.rendered) : s.chunk[s.rendered[i].id] = "Rendered"
@@ -387,13 +392,13 @@ TerminalInputsSettled == s.life \in TerminalLives =>
 
 Safety == /\ TypeOK /\ InputLedgerSafe /\ SingleContextOwner /\ JobCapacitySafe
           /\ SubmissionGateSafe /\ LeaseSafety /\ StageOwnershipSafe /\ AudioQueueSafe
-          /\ NoStalePublication /\ NoStaleRender /\ OrderedExactlyOnceRender
+          /\ NoStalePublication /\ NoStaleRender /\ BufferedIsNotPublishable /\ OrderedExactlyOnceRender
           /\ SuspendedAndStoppedSafe /\ TerminalInputsSettled
 
 AcceptedInputEventuallySettles == \A f \in Inputs :
     (s.input[f] # "Absent") ~> (s.input[f] \in {"Done", "Aborted"})
 OutputEventuallySettles == \A f \in Inputs :
-    (s.chunk[f] \in LiveChunks) ~> (s.chunk[f] \in {"Rendered", "Cancelled"})
+    (s.chunk[f] \in LiveChunks) ~> (s.chunk[f] \in {"Rendered", "Cancelled", "Buffered"})
 LeaseEventuallyReturns == \A p \in Slots :
     (s.slotOwner[p] # 0) ~> (s.slotOwner[p] = 0 \/ s.life = "Quarantined")
 DrainEventuallySettles == (s.life = "Draining") ~>

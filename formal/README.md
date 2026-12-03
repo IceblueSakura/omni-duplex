@@ -34,7 +34,7 @@
 python3 scripts/download_tlc.py
 ```
 
-运行全部 8 组正常模型检查与 9 项故障注入自检：
+运行全部 8 组正常模型检查与 10 项故障注入自检：
 
 ```bash
 python3 scripts/check_models.py --mutations --output ../verification/cpp-current/formal-models

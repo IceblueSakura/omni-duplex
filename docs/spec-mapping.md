@@ -67,9 +67,9 @@ C++ 的 `Snapshot{state, event}` 直接对应 TLA+ 规约中的 `Snapshot == [st
 | `StartTts` | 轮询选中 `TTS`、存在当前 `epoch` 的 `Hidden` 块 | 选最小 `id` 复用其持有槽位，登记 `TTS` 任务 → `SubmitJob` |
 | `StartT2w` | 轮询选中 `T2W`、存在当前 `epoch` 的 `Tokens` 块 | 选最小 `id` 复用其持有槽位，登记 `T2W` 任务 → `SubmitJob` |
 | `CompleteEncode` | 完整 `JobToken` 匹配在途 `Encode` 任务、非 `Quarantined` | 移除任务；`Closing` 下输入转 `Aborted`，否则转 `Encoded` → `JobRetired` |
-| `CompleteLlm` | 完整 `JobToken` 匹配在途 `LLM` 任务、合法 `Speak`/`Listen` 决定 | 移除任务；非 `Closing` 时推进 `committed`；仅当 `Active` 且同代次且为 `Speak` 时产出 `Hidden` → `JobRetired` |
+| `CompleteLlm` | 完整 `JobToken` 匹配在途 `LLM` 任务、合法 `Speak` / `Listen` / `ListenWithTail` 决定 | 移除任务；非 `Closing` 时推进 `committed`；`Active` 同代次的 `Speak` 或 `ListenWithTail` 排入 `Hidden`。`ListenWithTail` 切换为 `Listening`，不取消同代次音频 → `JobRetired` |
 | `CompleteTts` | 完整 `JobToken` 匹配在途 `TTS` 任务 | 移除任务；有效则转 `Tokens`，否则输出 `Cancelled`、槽位转 `Retiring` → `JobRetired` |
-| `CompleteT2w` | 完整 `JobToken` 匹配在途 `T2W` 任务 | 移除任务；有效则转 `Ready`，否则输出 `Cancelled`、槽位转 `Retiring` → `JobRetired` |
+| `CompleteT2w` | 完整 `JobToken` 匹配在途 `T2W` 任务 | 移除任务；有效且有 PCM 则转 `Ready`；无 PCM 则 `Buffered`，旧代次则 `Cancelled`，后二者的槽位转 `Retiring` → `JobRetired` |
 | `PublishAudio{id}` | `Active`、同代次 `Ready`、`audio_q` 有空位、更早的同代次输出均已推进 | 入队 `audio_q` 并追加 `published`，中间槽位转 `Retiring` |
 | `ReclaimSlot{slot}` | 槽位为 `Retiring`、没有任何 `jobs` 引用该槽位、非 `Quarantined` | 槽位变 `Free`、`slot_owner` 清 0（**保留 `slot_lease` 不清零**） |
 | `BeginRender` | `render_pending == 0`、`audio_q` 非空、非 `Quarantined` | 队首移入 `render_pending`；**此时尚未最终接受播放** |
@@ -87,7 +87,7 @@ C++ 的 `Snapshot{state, event}` 直接对应 TLA+ 规约中的 `Snapshot == [st
 
 ---
 
-## 4. `ApplyStatus` 与 13 项内置安全检查
+## 4. `ApplyStatus` 与 14 项内置安全检查
 
 | 返回值 | 含义 | 状态与轨迹处理 |
 |---|---|---|
@@ -98,7 +98,7 @@ C++ 的 `Snapshot{state, event}` 直接对应 TLA+ 规约中的 `Snapshot == [st
 | `WrongThread` | 调用来自非构造线程 | 未读取可变状态直接拒绝 |
 | `InvariantViolation` | 候选状态未通过安全校验（实现缺陷防线） | 拒绝提交，保留原状态 |
 
-每次提交前，`validate_snapshot()` 都会全量校验与主规约完全同名的 13 项安全属性：
+每次提交前，`validate_snapshot()` 都会全量校验与主规约完全同名的 14 项安全属性：
 
 1. `TypeOK`（枚举合法性、数组长度与集合无重复）
 2. `InputLedgerSafe`（输入编号前沿、完成前沿与在途输入容量）
@@ -113,6 +113,7 @@ C++ 的 `Snapshot{state, event}` 直接对应 TLA+ 规约中的 `Snapshot == [st
 11. `OrderedExactlyOnceRender`（播放记录严格递增且仅接受一次）
 12. `SuspendedAndStoppedSafe`（`Suspended` / `Closed` / `Failed` 必须已完全排空）
 13. `TerminalInputsSettled`（到达终态时所有已接纳输入均为 `Done` 或 `Aborted`）
+14. `BufferedIsNotPublishable`（无 PCM 的完成不持有可发布的 epoch，也不产生发布记录）
 
 ---
 

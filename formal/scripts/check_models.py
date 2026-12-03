@@ -141,6 +141,12 @@ def load_cases(specs_dir, include_mutations):
                      "NumSlots", 2),
         "OrderedExactlyOnceRender", "Allow a later ready speech block to publish first.",
     )
+    add_mutation(
+        "mutation_runtime_buffered_epoch", model, model + ".cfg",
+        replace_exact(runtime, "!.chunkEpoch[j.id] = IF live /\\ ~ready THEN 0 ELSE @", "!.chunkEpoch[j.id] = @"),
+        invariant_config(runtime_config, "BufferedIsNotPublishable", True),
+        "BufferedIsNotPublishable", "Leave an output epoch on a settled no-PCM completion.",
+    )
 
     model = "KvInterleave"
     kv = (specs_dir / (model + ".tla")).read_text(encoding="utf-8")

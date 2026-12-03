@@ -1,6 +1,8 @@
 #include "omni/manual_backend.hpp"
 #include "omni/runtime.hpp"
+#include "pcm_ring.hpp"
 
+#include <array>
 #include <cstddef>
 #include <exception>
 #include <functional>
@@ -237,7 +239,7 @@ void completion_event_preserves_stage_identity_and_llm_decision() {
     const auto encode_event = completion_event(BackendCompletion{encode, Decision::Listen});
     CHECK(std::holds_alternative<ev::CompleteEncode>(encode_event));
     CHECK(std::get<ev::CompleteEncode>(encode_event).token == encode);
-    for (const auto decision : {Decision::Listen, Decision::Speak}) {
+    for (const auto decision : {Decision::Listen, Decision::Speak, Decision::ListenWithTail}) {
         const auto event = completion_event(BackendCompletion{llm, decision});
         CHECK(std::holds_alternative<ev::CompleteLlm>(event));
         CHECK(std::get<ev::CompleteLlm>(event).token == llm);
@@ -249,6 +251,8 @@ void completion_event_preserves_stage_identity_and_llm_decision() {
     const auto t2w_event = completion_event(BackendCompletion{t2w, Decision::Listen});
     CHECK(std::holds_alternative<ev::CompleteT2w>(t2w_event));
     CHECK(std::get<ev::CompleteT2w>(t2w_event).token == t2w);
+    CHECK(std::get<ev::CompleteT2w>(t2w_event).has_pcm);
+    CHECK(!std::get<ev::CompleteT2w>(completion_event(BackendCompletion{t2w, Decision::Listen, false})).has_pcm);
     auto bad = llm;
     bad.job.stage = static_cast<Stage>(999);
     expect_throws<std::invalid_argument>([&] { (void)completion_event(BackendCompletion{bad}); });
@@ -304,6 +308,24 @@ void adapter_completion_reenters_the_owner_without_losing_cancelled_input() {
     CHECK(backend.try_submit(llm) == SubmitStatus::Duplicate);
 }
 
+void playback_ring_keeps_new_epoch_after_wraparound() {
+    staged::PcmRing<int> ring(5);
+    CHECK(ring.push(std::array{1, 2, 3, 4}));
+    std::array<int, 3> read{};
+    CHECK(ring.pop(read) == 3);
+    CHECK((read == std::array{1, 2, 3}));
+    CHECK(ring.push(std::array{5, 6}));
+    CHECK(!ring.push(std::array{7, 8, 9}));
+    // Old samples are still in the ring when a fresh enqueue arrives.
+    ring.discard();
+    CHECK(ring.push(std::array{7, 8}));
+    read.fill(0);
+    CHECK(ring.pop(read) == 2);
+    CHECK((read == std::array{7, 8, 0}));
+    CHECK(ring.available() == 0);
+    CHECK(ring.free() == 5);
+}
+
 } // namespace
 
 int main() {
@@ -317,6 +339,7 @@ int main() {
         {"completion checks full token and decision", completion_requires_full_identity_and_valid_decision},
         {"completion event mapping", completion_event_preserves_stage_identity_and_llm_decision},
         {"adapter completion returns to runtime owner", adapter_completion_reenters_the_owner_without_losing_cancelled_input},
+        {"playback ring discards only the old epoch across wraparound", playback_ring_keeps_new_epoch_after_wraparound},
     };
     std::size_t failures = 0;
     for (const auto& [name, test] : tests) {

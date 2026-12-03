@@ -91,8 +91,8 @@
 
 | 编号 | 当前状态 | 后续接入目标 |
 |---|---|---|
-| 1 | `OmniDuplexRuntime` 每输入至多 1 个抽象语音块 | 在适配器中支持单个 `input_id` 驱动多个 `condition` 片段，并对接 `turn_end` 有序冲刷 |
-| 2 | `ManualBackend` 为单线程手动推进的测试替身 | 实现基于并发工作线程 + 控制线程 completion mailbox 的真实 `BackendPort`，接通 Metal/CoreML 事件栅栏 |
+| 1 | 流式适配器跨输入保留 TTS/Token2Wav 状态，EOS 或自然 Listen 有序冲刷；主内核仍按输入接收聚合 PCM | 在并行调度中显式跟踪跨输入 `turn_id` / `chunk_seq` 与 PCM 窗口身份 |
+| 2 | 真实音频后端一次执行 1 个任务，用同步推理入口取得完成证据 | 扩展有界并行阶段与跨线程事件；为新增的设备路径分别验证同步语义 |
 | 3 | `Config::num_inputs`、`interrupt_budget`、`suspend_budget` 为有限验证预算 | 设计长会话输入账本回收、可重试 `attempt` 编号与数值溢出防护规约 |
 | 4 | 仅在主内核实现逻辑输出取消 | 按阶段二计划接入 `KvInterleave.tla` 的记录表、裁剪与重放恢复机制 |
-| 5 | 无音频设备回调；`apply()` 每次会复制状态并校验 | 保持 `Runtime` 独立运行于控制线程，仅通过无锁/预分配环形缓冲向 CoreAudio 等实时音频回调交付 PCM |
+| 5 | `AudioAccepted` 驱动 WAV 和可选的 CoreAudio 播放，预分配环形缓冲隔离设备回调 | 接入回声消除、自动插话和其他平台设备 |

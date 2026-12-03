@@ -2,18 +2,18 @@
 
 **Omni Duplex Runtime** 是全双工多模态语音/视频交互系统的控制协议内核与形式化规约仓库，面向 [`llama.cpp-omni`](https://github.com/tc-mb/llama.cpp-omni)（MiniCPM-o 4.5 等模型）的底层运行调度需求而设计。
 
-项目当前已落地 **C++20 纯控制状态机（`omni::runtime`）**、**确定性测试后端（`ManualBackend`）**、**三份可执行的 TLA+ 协议规约**，以及将 C++ 真实运行快照回放至规约校验器的自动化闭环；模型权重加载、张量推理、设备同步与实时音频播放作为后续接入层推进。
+项目当前已落地 **C++20 控制状态机（`omni::runtime`）**、**确定性测试后端（`ManualBackend`）**、**三份可执行的 TLA+ 协议规约**和 C++ 轨迹校验。可选的 `omni_audio_run` 已接通 MiniCPM-o 4.5 真实推理：从 WAV 或 macOS 麦克风采集输入，按协议驱动 Encode / LLM / TTS / Token2Wav，将通过播放提交点的 PCM 写入 WAV 或送到 CoreAudio。
 
 ---
 
 ## 控制结构与核心设计
 
-`omni::Runtime` 由单一控制线程串行拥有。外部事件提交后，内核先检查前置条件，在私有候选副本上执行状态转移并完成 13 项安全检查，再通过一次 `noexcept swap` 原子提交状态，并返回需要外部执行的 `Effect` 列表。状态机内部不直接调用后端、不分配设备显存，也不做文件或音频 I/O。
+`omni::Runtime` 由单一控制线程串行拥有。外部事件提交后，内核先检查前置条件，在私有候选副本上执行状态转移并完成 14 项安全检查，再通过一次 `noexcept swap` 原子提交状态，并返回需要外部执行的 `Effect` 列表。状态机内部不直接调用后端、不分配设备显存，也不做文件或音频 I/O。
 
 ```mermaid
 flowchart LR
     E["外部事件 / 后端完成通知"] --> R["Runtime::apply（单控制线程）"]
-    R --> V["前置条件检查 + 13 项安全校验"]
+    R --> V["前置条件检查 + 14 项安全校验"]
     V -- "通过：noexcept swap" --> S["提交新 Snapshot"]
     V -- "拒绝：状态不变" --> X["Blocked / Invalid / WrongThread"]
     S --> F["输出 Effect 列表"]
@@ -86,11 +86,36 @@ python3 scripts/verify_cpp_traces.py \
   --binary build/debug/omni_runtime_demo \
   --output verification/cpp-current/debug
 
-# 2. TLA+ 规约模型检查与 9 项故障注入自检（共 17 项）
+# 2. TLA+ 规约模型检查与故障注入自检
 python3 formal/scripts/check_models.py \
   --mutations \
   --output verification/cpp-current/formal-models
 ```
+
+### 真实后端（可选）
+
+准备 [`llama.cpp-omni` 锁定提交 `7bee433`](formal/docs/upstream-contracts.md) 和完整的 MiniCPM-o 4.5 GGUF 目录（LLM、`audio/`、`tts/`、`token2wav-gguf/`）。以下命令在项目 devShell 中运行；输出路径应不存在。
+
+```bash
+UPSTREAM="$PWD/../llama.cpp-omni"
+MODEL="$PWD/../models/MiniCPM-o-4_5-gguf/MiniCPM-o-4_5-Q4_K_M.gguf"
+cmake -S . -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DOMNI_LLAMA_CPP_OMNI_SOURCE="$UPSTREAM" -DENABLE_COREML=OFF
+cmake --build build/native --target omni_audio_run --parallel
+
+# 覆盖打断、损坏输入和跨输入流式合成；全部回放到 TLC。
+python3 scripts/verify_native_audio.py --upstream "$UPSTREAM" --model "$MODEL" \
+  --output build/native/audio-smoke
+
+# macOS 实时会话：打印 audio_ready=CoreAudio 后，对麦克风说话。
+build/native/omni_audio_run --model "$MODEL" \
+  --reference "$UPSTREAM/tools/omni/assets/default_ref_audio/default_ref_audio.wav" \
+  --mic 15 --output build/native/audio-live
+```
+
+`--mic N` 采集最多 `N` 个一秒单元（1–60），默认前三个单元让模型进入监听；测试短句可加 `--startup-listen 0`。建议用耳机，当前没有回声消除，也不会自动把人声检测当成打断。对启动时打印的 PID 执行 `kill -USR1 <pid>` 可打断尚未送入设备的语音；`Ctrl-C` 停止采集并结束当前已接纳的输入。若系统提示，请授予运行终端麦克风访问权限。
+
+文件模式可重复传 `--input`；`--stream` 开启跨输入语音续接，`--play` 把接受的 PCM 同时送往 macOS 默认输出。每次运行留存 `runtime.ndjson`、`runtime.cfg` 和接受的 `reply.wav`（无接受音频时不创建 WAV）；麦克风原始 PCM 不落盘。后台推理一次只处理一个阶段，采集和输出各自连续运行，所有设备队列有界。
 
 ---
 
@@ -149,8 +174,7 @@ target_link_libraries(your_target PRIVATE omni::runtime)
 
 ## 当前状态与后续路线
 
-- **已就绪**：单会话控制状态机（`OmniDuplexRuntime.tla` 的 C++20 落地震荡验证）、`ManualBackend` 测试替身、11 场景 C++ → TLA+ 严格重放、17 项 TLA+ 模型/故障注入自检、macOS 与 Linux 双平台验证基线。
+- **已就绪**：单会话控制状态机、`ManualBackend` 测试替身、C++ → TLA+ 严格重放、macOS 与 Linux 控制内核基线，以及 MiniCPM-o 4.5 文件模式和 macOS 麦克风/播放闭环。
 - **下一步推进**：
-  1. 封装 `llama.cpp-omni`（基线 `7bee433`）实现真实 `BackendPort`，接入跨线程完成投递队列（mailbox）、Metal/CoreML 同步栅栏与真实张量/PCM 生命周期管理。
-  2. 将 [StreamingBoundaries.tla](formal/specs/StreamingBoundaries.tla) 的多 chunk / 自然 Listen 有序收尾 / 25+3 滑动窗口规则与 [KvInterleave.tla](formal/specs/KvInterleave.tla) 的输入保留和重放策略落入 C++ 适配器。
-  3. 扩展长会话输入编号与记录表回收策略，隔离实时音频回调函数（如 CoreAudio）与主控制状态机。
+  1. 增加声学回声消除与自动插话检测，按实际设备验证低延迟输入和打断，再接视频编码。
+  2. 扩展长会话输入账本和并行调度；按 [KvInterleave.tla](formal/specs/KvInterleave.tla) 落地未听输出的 KV 裁剪与重放。
