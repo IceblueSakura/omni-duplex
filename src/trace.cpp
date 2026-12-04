@@ -72,6 +72,7 @@ void job(std::ostream& out, const Job& j) {
 }  // namespace
 
 std::string snapshot_json(const Snapshot& snapshot) {
+    if (snapshot.state.rolling) throw std::invalid_argument("TLC snapshots require a finite reference scenario");
     std::ostringstream out;
     out.imbue(std::locale::classic());
     const auto& s = snapshot.state;
@@ -114,6 +115,7 @@ void write_snapshot(std::ostream& output, const Snapshot& snapshot) {
 }
 
 void write_model_config(std::ostream& output, const Config& c) {
+    if (c.rolling) throw std::invalid_argument("TLC model configuration requires a finite reference scenario");
     std::ostringstream text;
     text.imbue(std::locale::classic());
     text << "SPECIFICATION Spec\nCONSTANTS\n"

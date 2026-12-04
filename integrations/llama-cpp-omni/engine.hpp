@@ -3,37 +3,69 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace omni::staged {
 
-struct EngineConfig {
+struct BundleConfig {
     std::string model;
     std::string audio_model;
     std::string tts_model;
     std::string voice;
-    std::string scratch;
-    int startup_listen;
-    int gpu_layers;
-    std::string vocoder_device;
-    bool streaming;
+    int gpu_layers = 99;
+    std::string vocoder_device = "gpu:0";
+    std::string vision_model; // empty for audio-only sessions
+    int n_ctx = 4096;
+    int n_threads = 4;
+};
+
+struct SlidingWindow {
+    int high_water_tokens = 0; // both zero selects defaults from the actual context size
+    int low_water_tokens = 0;
+};
+
+struct SessionConfig {
+    std::string system_prompt = "Streaming Duplex Conversation! You are a helpful assistant.";
+    int startup_listen = 3;
+    bool streaming = true;
+    std::optional<SlidingWindow> sliding_window;
+};
+
+struct UnitFlags {
+    bool force_listen = false;
+};
+
+struct FileUnit {
+    std::string wav;
+    std::string image; // optional overview for this input only
+    UnitFlags flags;
 };
 
 struct Encoded {
     std::vector<float> embedding;
     int positions;
+    std::vector<float> overview;
 };
 
-struct Condition {
+struct ConditionChunk {
     std::vector<std::int32_t> ids;
     std::vector<float> hidden;
     int width;
 };
 
+struct KvTelemetry {
+    int used;
+    int capacity;
+    int system_preserved;
+    int dropped_turns;
+    int dropped_units;
+};
+
 struct Decoded {
     std::string text;
-    std::vector<Condition> conditions;
+    std::vector<ConditionChunk> conditions;
     bool speaks = false;
     bool listen = false;
     bool finish_turn = false;
@@ -43,18 +75,40 @@ struct Tokens { std::vector<std::int32_t> values; bool final = false; };
 struct Pcm { std::vector<float> samples; std::size_t windows = 0; bool final = false; };
 inline constexpr int sample_rate = 24000;
 inline constexpr int capture_rate = 16000;
+inline constexpr double max_listen_prob_scale = 8.0;
 
-// Encode exclusively uses APM and may overlap CPU vocoder work. Keep all
-// other entry points serialized and never run two encodes at once.
-class Engine {
+// One loaded bundle can serve consecutive sessions without remapping weights.
+// The mutable inference contexts can be leased by at most one session.
+class ModelBundle {
 public:
-    explicit Engine(const EngineConfig& config);
-    ~Engine();
+    explicit ModelBundle(const BundleConfig& config);
+    ~ModelBundle();
+    ModelBundle(const ModelBundle&) = delete;
+    ModelBundle& operator=(const ModelBundle&) = delete;
+
+private:
+    friend class DuplexSession;
+    struct Impl;
+    std::shared_ptr<Impl> impl_;
+};
+
+// Encode exclusively uses APM (and optionally VPM) and may overlap CPU
+// vocoder work for audio-only input. Serialize all other calls. Retire all
+// jobs before destruction; a quarantined device must not be reset or reused.
+class DuplexSession {
+public:
+    DuplexSession(ModelBundle& bundle, const SessionConfig& config);
+    ~DuplexSession();
+    int kv_system_tokens() const;
     void enter_epoch(std::uint64_t epoch);
     bool open_turn(std::uint64_t epoch) const; // only query after worker retirement
-    Encoded encode(const std::string& wav);
+    Encoded encode(const FileUnit& input);
     Encoded encode(const std::vector<std::int16_t>& input);
-    Decoded decode(Encoded& input, bool last_input);
+    void set_listen_prob_scale(float scale); // serialize with decode
+    Decoded decode(Encoded& input, bool last_input, UnitFlags flags = {});
+    // Owner-thread checkpoint: call after LLM retires, while Active and before
+    // dispatching another LLM write. On resume, service it before new LLM work.
+    std::optional<KvTelemetry> maintain_kv();
     Tokens synthesize(Decoded& input);
     Pcm waveform(const Tokens& input, std::atomic_bool* vocoder_started);
 

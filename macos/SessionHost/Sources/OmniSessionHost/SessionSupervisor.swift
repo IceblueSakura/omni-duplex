@@ -4,8 +4,14 @@ import Foundation
 /// One UI-facing owner for one child at a time. Never calls waitUntilExit on
 /// the UI thread, never treats a signal or a clean pipe EOF as Runtime.Closed.
 @MainActor public final class SessionSupervisor {
-    public enum Command: String { case next, interrupt, finish, abort }
-    public enum Failure: Error { case busy, staleSession, finishing, notAwaitingInput, commandPipe(Int32), invalidTimeout }
+    public enum Command: String {
+        case next, interrupt, suspend, resume, finish, abort
+        case forceListenOn = "force_listen_on", forceListenOff = "force_listen_off"
+        case updateRuntimeParams = "update_runtime_params"
+    }
+    public enum Failure: Error {
+        case busy, staleSession, finishing, notAwaitingInput, notSuspended, commandPipe(Int32), invalidTimeout, invalidRuntimeParams
+    }
     public typealias Event = [String: Any]
     private final class Child {
         let id = UUID().uuidString
@@ -15,6 +21,7 @@ import Foundation
         var eof = false, finishing = false, outcomeSent = false
         var forced: String?
         var awaitingInput = false
+        var suspended = false
         let operationTimeout: Double, finishTimeout: Double
         init(operation: Double, finish: Double) { operationTimeout = operation; finishTimeout = finish }
     }
@@ -80,16 +87,25 @@ import Foundation
         return id
     }
 
-    public func send(_ command: Command, session id: String) throws {
+    public func send(_ command: Command, session id: String, listenProbabilityScale: Double? = nil) throws {
         guard let c = child, c.id == id, !c.outcomeSent else { throw Failure.staleSession }
         if command == .abort { force(c, "aborted"); return }
         guard !c.finishing && c.forced == nil && c.exitStatus == nil && c.terminal == nil else { throw Failure.finishing }
+        var fields = ""
+        if command == .updateRuntimeParams {
+            guard let scale = listenProbabilityScale, scale.isFinite else { throw Failure.invalidRuntimeParams }
+            fields = ",\"listen_prob_scale\":\(scale)"
+        } else if listenProbabilityScale != nil { throw Failure.invalidRuntimeParams }
         if command == .finish { c.finishing = true; arm(c, c.finishTimeout, "finish_timeout") }
+        if command == .resume {
+            guard c.suspended else { throw Failure.notSuspended }
+            arm(c, c.operationTimeout, "worker_timeout")
+        }
         if command == .next {
             guard c.awaitingInput else { throw Failure.notAwaitingInput }
             c.awaitingInput = false; arm(c, c.operationTimeout, "worker_timeout")
         }
-        let bytes = Data("{\"session\":\"\(id)\",\"op\":\"\(command.rawValue)\"}\n".utf8)
+        let bytes = Data("{\"session\":\"\(id)\",\"op\":\"\(command.rawValue)\"\(fields)}\n".utf8)
         var n: Int
         repeat {
             n = bytes.withUnsafeBytes { Darwin.write(c.input.fileHandleForWriting.fileDescriptor, $0.baseAddress, $0.count) }
@@ -131,15 +147,20 @@ import Foundation
         case "closed", "error":
             c.terminal = kind; c.reason = e["reason"] as? String
         case "awaiting_input": c.awaitingInput = true
+        case "suspending": c.awaitingInput = false
+        case "suspended": c.awaitingInput = false; c.suspended = true
+        case "resumed": c.suspended = false
         case "stage", "ready": c.awaitingInput = false
-        case "interrupted", "rejected", "finishing", "decision", "audio", "tail", "render_pending", "input_idle": break
+        case "interrupted", "rejected", "finishing", "decision", "audio", "tail", "render_pending", "input_idle",
+             "force_listen", "runtime_params": break
         default: c.reason = "unknown worker event"; force(c, "protocol_error"); return
         }
         if !c.finishing && c.exitStatus == nil {
-            if (kind == "awaiting_input" && e["prefetch"] as? Bool != true) || (kind == "input_idle" && c.awaitingInput) {
+            if kind == "suspended" || (kind == "awaiting_input" && e["prefetch"] as? Bool != true)
+                || (kind == "input_idle" && c.awaitingInput) {
                 c.deadline?.cancel()
             }
-            else if c.terminal != nil || ["ready", "stage", "render_pending", "audio", "decision"].contains(kind) {
+            else if c.terminal != nil || ["ready", "stage", "render_pending", "audio", "decision", "suspending", "resumed"].contains(kind) {
                 arm(c, c.operationTimeout, "worker_timeout")
             }
         }

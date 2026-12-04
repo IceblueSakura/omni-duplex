@@ -1,4 +1,5 @@
 import Darwin
+import CoreFoundation
 import Foundation
 import OmniSessionHost
 
@@ -13,7 +14,10 @@ import OmniSessionHost
               {"op":"start","args":["--model","m.gguf","--reference","ref.wav","--input","a.wav","--output","new-dir"]}
               {"op":"next","session":"ID from started"}
               {"op":"finish","session":"ID from started"}
-            Also accepts interrupt and abort. Wait for outcome before starting again.
+            Also accepts interrupt, suspend, resume, and abort. Suspend/resume require file inputs.
+            force_listen_on interrupts once and locks Listen; force_listen_off releases it.
+            update_runtime_params accepts a numeric listen_prob_scale.
+            Wait for suspended before resume and outcome before starting again.
             Optional start fields: startupTimeout, operationTimeout, finishTimeout (seconds).
             EOF abandons the active session. Normal batch clients keep stdin open until outcome.
             """); if args.count != 2 { exit(2) }; return
@@ -39,7 +43,13 @@ import OmniSessionHost
                 } else {
                     guard let id = obj["session"] as? String,
                           let command = SessionSupervisor.Command(rawValue: op) else { throw SessionSupervisor.Failure.staleSession }
-                    try host.send(command, session: id)
+                    let scale: Double?
+                    if let raw = obj["listen_prob_scale"] {
+                        guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID()
+                        else { throw SessionSupervisor.Failure.invalidRuntimeParams }
+                        scale = number.doubleValue
+                    } else { scale = nil }
+                    try host.send(command, session: id, listenProbabilityScale: scale)
                 }
             } catch { emit(["event":"host_error", "reason":String(describing: error)]) }
         }

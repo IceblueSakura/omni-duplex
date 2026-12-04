@@ -18,25 +18,32 @@ void gate(const char* stage) {
 }
 } // namespace
 
-struct Engine::Impl { std::uint64_t epoch = 1; bool open = false; };
-Engine::Engine(const EngineConfig& config) : impl_(std::make_unique<Impl>()) {
-    root = std::filesystem::path(config.scratch).parent_path();
+void configure_fixture(const std::filesystem::path& path) { root = path; }
+ModelBundle::ModelBundle(const BundleConfig&) {
     while (std::filesystem::exists(root.parent_path() / "hold.Load")) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
-Engine::~Engine() = default;
-void Engine::enter_epoch(std::uint64_t epoch) {
+ModelBundle::~ModelBundle() = default;
+
+struct DuplexSession::Impl { std::uint64_t epoch = 1; bool open = false; };
+DuplexSession::DuplexSession(ModelBundle&, const SessionConfig&) : impl_(std::make_unique<Impl>()) {}
+DuplexSession::~DuplexSession() = default;
+void DuplexSession::enter_epoch(std::uint64_t epoch) {
     if (impl_->epoch != epoch) { impl_->open = false; impl_->epoch = epoch; }
 }
-bool Engine::open_turn(std::uint64_t epoch) const { return impl_->open && impl_->epoch == epoch; }
-Encoded Engine::encode(const std::string&) { gate("Encode"); return {{1}, 1}; }
-Encoded Engine::encode(const std::vector<std::int16_t>&) { throw std::logic_error("unexpected capture"); }
-Decoded Engine::decode(Encoded&, bool last) {
-    gate("LLM"); return {.text = "分段\n\"test\"", .speaks = true, .finish_turn = last};
+bool DuplexSession::open_turn(std::uint64_t epoch) const { return impl_->open && impl_->epoch == epoch; }
+Encoded DuplexSession::encode(const FileUnit&) { gate("Encode"); return {{1}, 1, {}}; }
+Encoded DuplexSession::encode(const std::vector<std::int16_t>&) { throw std::logic_error("unexpected capture"); }
+void DuplexSession::set_listen_prob_scale(float) {}
+Decoded DuplexSession::decode(Encoded&, bool last, UnitFlags flags) {
+    gate("LLM");
+    if (flags.force_listen) return {.listen = true};
+    return {.text = "分段\n\"test\"", .speaks = true, .finish_turn = last};
 }
-Tokens Engine::synthesize(Decoded& input) {
+std::optional<KvTelemetry> DuplexSession::maintain_kv() { return std::nullopt; }
+Tokens DuplexSession::synthesize(Decoded& input) {
     gate("TTS"); impl_->open = !input.finish_turn; return {{1}, input.finish_turn};
 }
-Pcm Engine::waveform(const Tokens& input, std::atomic_bool* vocoder_started) {
+Pcm DuplexSession::waveform(const Tokens& input, std::atomic_bool* vocoder_started) {
     if (vocoder_started) vocoder_started->store(true, std::memory_order_relaxed);
     gate("T2W");
     if (vocoder_started) vocoder_started->store(false, std::memory_order_relaxed);

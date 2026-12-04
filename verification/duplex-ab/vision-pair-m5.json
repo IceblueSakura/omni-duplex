@@ -1,0 +1,72 @@
+{
+  "platform": "Apple M5, 32 GiB, Metal, Q4_K_M, stock 7bee433",
+  "scenario": "One 8-unit, 1 Hz run per condition and side in the final build; optional 448x448 overview PNG on unit 2 only; first PCM from availability of unit 1; stock callback has no input id.",
+  "runs": {
+    "A-blue": {
+      "n": 8,
+      "ready_s": 2.340670500001579,
+      "first_pcm_s": 2.2227360420001787,
+      "pcm_own_p95_s": null,
+      "decision_p95_s": 0.6069458330021007,
+      "pending_decisions_peak": 1,
+      "audio_s": 2.72,
+      "steady_mib": 4406.758491516113,
+      "text": "画面是蓝色的。"
+    },
+    "A-none": {
+      "n": 8,
+      "ready_s": 2.049154667001858,
+      "first_pcm_s": 2.089928332999989,
+      "pcm_own_p95_s": null,
+      "decision_p95_s": 0.4908043329996872,
+      "pending_decisions_peak": 1,
+      "audio_s": 1.44,
+      "steady_mib": 3170.9294509887695,
+      "text": "画面是绿色的。"
+    },
+    "A-red": {
+      "n": 8,
+      "ready_s": 2.415948166999442,
+      "first_pcm_s": 2.202678041998297,
+      "pcm_own_p95_s": null,
+      "decision_p95_s": 0.6081867499960936,
+      "pending_decisions_peak": 1,
+      "audio_s": 2.44,
+      "steady_mib": 4408.258514404297,
+      "text": "画面是红色的。"
+    },
+    "B-blue": {
+      "n": 8,
+      "ready_s": 2.0556759589962894,
+      "first_pcm_s": 2.505311499997333,
+      "pcm_own_p95_s": 1.559269666999171,
+      "decision_p95_s": 0.987638667000283,
+      "pending_decisions_peak": 1,
+      "audio_s": 2.52,
+      "steady_mib": 4878.805709838867,
+      "text": "画面是蓝色的。"
+    },
+    "B-none": {
+      "n": 8,
+      "ready_s": 2.5879740420059534,
+      "first_pcm_s": 2.1356734590008273,
+      "pcm_own_p95_s": 1.1370642089968896,
+      "decision_p95_s": 0.5780052499976591,
+      "pending_decisions_peak": 1,
+      "audio_s": 1.52,
+      "steady_mib": 3614.2266006469727,
+      "text": "画面是绿色的。"
+    },
+    "B-red": {
+      "n": 8,
+      "ready_s": 1.9863632089982275,
+      "first_pcm_s": 2.4813749590030056,
+      "pcm_own_p95_s": 1.5375587500020629,
+      "decision_p95_s": 0.9632246659966768,
+      "pending_decisions_peak": 1,
+      "audio_s": 2.32,
+      "steady_mib": 4879.165061950684,
+      "text": "画面是红色的。"
+    }
+  }
+}

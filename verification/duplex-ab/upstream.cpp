@@ -23,18 +23,30 @@ static void emit(json e) {
 int main(int argc, char** argv) {
     // MODEL REF OUT INPUT... (one second per input; the caller controls pacing).
     if (argc < 5) return 2;
+    std::vector<OmniDuplexFrame> frames;
+    bool visual = false;
+    for (int i = 4; i < argc; ++i) {
+        if (std::string(argv[i]) == "--image") {
+            if (frames.empty() || !frames.back().img_fname.empty() || ++i == argc) return 2;
+            frames.back().img_fname = argv[i]; frames.back().max_slice_nums = 1;
+            visual = true;
+        } else {
+            auto& f = frames.emplace_back(); f.aud_fname = argv[i]; f.user_seq = frames.size();
+        }
+    }
     events = fdopen(dup(STDOUT_FILENO), "w");
     if (!events || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 2;
     common_params params;
     fs::path root = fs::path(argv[1]).parent_path();
     params.model.path = argv[1]; params.apm_model = (root / "audio/MiniCPM-o-4_5-audio-F16.gguf").string();
     params.tts_model = (root / "tts/MiniCPM-o-4_5-tts-F16.gguf").string();
+    if (visual) params.vpm_model = (root / "vision/MiniCPM-o-4_5-vision-F16.gguf").string();
     params.n_ctx = 4096; params.n_predict = 32; params.n_gpu_layers = 99;
     params.sampling.seed = 42; params.cpuparams.n_threads = 4;
     if (const char* dit = std::getenv("AB_DIT_MODEL")) params.token2wav_coreml_model_path = dit;
     common_init(); fs::create_directories(argv[3]);
-    auto* ctx = omni_init(&params, 1, true, (root / "tts").string(), -1, "gpu:0", true, nullptr, nullptr, argv[3]);
-    if (!ctx || !ctx->token2wav_initialized || ctx->use_python_token2wav) return 1;
+    auto* ctx = omni_init(&params, visual ? 2 : 1, true, (root / "tts").string(), -1, "gpu:0", true, nullptr, nullptr, argv[3]);
+    if (!ctx || (visual && !ctx->ctx_vision) || !ctx->token2wav_initialized || ctx->use_python_token2wav) return 1;
     ctx->async = true; ctx->force_listen_count = 0; ctx->sliding_window_config.mode = "off";
     ctx->ref_audio_path = argv[2];
     ctx->audio_output_cb = [](const float* pcm, int n, int rate, bool final) {
@@ -44,7 +56,7 @@ int main(int argc, char** argv) {
     };
     if (!omni_duplex_session_begin(ctx, argv[2], argv[3])) return 1;
     emit({{"event","ready"}});
-    const int count = argc-4;
+    const int count = static_cast<int>(frames.size());
     std::thread results([&]{
         for (int i=1; i<=count; ++i) {
             OmniDuplexFrameResult r;
@@ -68,8 +80,7 @@ int main(int argc, char** argv) {
             { std::lock_guard<std::mutex> lock(ctx->text_mtx); ctx->text_queue.clear(); ctx->text_done_flag=true; }
             ctx->text_cv.notify_all(); emit({{"event","interrupted"}});
         } else if (op=="next") {
-            OmniDuplexFrame f; f.user_seq=next; f.aud_fname=argv[3+next];
-            if (omni_duplex_push_frame(ctx,f)!=next) std::_Exit(5);
+            if (omni_duplex_push_frame(ctx,frames[next-1])!=next) std::_Exit(5);
             ++next;
         } else std::_Exit(6);
     }

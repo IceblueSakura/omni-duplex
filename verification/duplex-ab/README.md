@@ -94,6 +94,38 @@ python3 verification/duplex-ab/overlap.py --staged build/native/omni_audio_run \
 
 单独录制同一 worker 的六个已就绪输入，两次输出均为 127,680 帧且 WAV 相同；同进程 GPU 活动与 CPU 声码器的采样交点从 **0/936** 增至 **73/938**。首音不受下一帧加速，收益主要来自流式积压减少。生命周期 CPU 与峰值内存没有可辨的改善，未测耗电。两在途时 `finish` 会保留预取输入；`interrupt` 会抑制旧 PCM、按新代次提交后续语音；Swift 的活动超时仍生效。
 
+### 生产账本与 turn 级滑窗：10 分钟定速投料
+
+```sh
+python3 verification/duplex-ab/long-kv.py --staged build/native/omni_audio_run \
+  --upstream ../llama.cpp-omni --model "$MODEL" --output build/long-kv
+```
+
+默认每秒释放 1 个公开 fixture，共 610 个单元，启用 APM/声码器重叠。通过保留 WAV 交付的 P0 文件会话驱动生产滚动账本，不录制全量 TLC 快照、不使用声卡。`summary.json` 记录系统保留长度、真实淘汰点、决策 P95 和等待决策峰值；测试检查所有输入按序结算、WAV 匹配、真实整轮裁剪及 KV 降至低水位。P95 目标是否达成单独报告，不把这项文件投料当作 Finder / AEC / 音频路由验收。
+
+**M5 单次长测（2026-12-04）。** 610 个输入全部按序结算，交付 224 秒语音；系统前缀 82 token 保持不变，9 次裁剪降至低水位，共淘汰 30 个完整轮次、376 个单元。定速释放抖动最大 7.5 ms，决策 P95 **1.162 s（未过 1 s 目标）**、待决策峰值 2，末单元释放后 0.418 s 关闭。93 个超过 1 s 的决策都紧跟前一输入的 T2W，只有 5 个恰好是整轮裁剪点。本次证据可将下一次性能诊断聚焦到上一单元发声期间的准入与阶段交接，不能单凭相关性把时延归因给某个 kernel。
+
+### 文件视觉输入：同一句话，换图是否改变回答？
+
+用 macOS `say`（Tingting）生成一次“画面是什么颜色？”，分成 2 个一秒的 16 kHz 单声道单元，再接 6 个静音单元。每秒投递一次，第二单元可附 448×448 全红或全蓝 PNG，其余单元无图。A 通过原生 `OmniDuplexFrame.img_fname` 投递；B 用 `--input WAV --image PNG`。两侧都使用官方视觉 GGUF、单 overview、相同参考音色、seed 和采样设置；B 仍使用分段 prefill，**未**强制模型开口或修改提示词。该用例用可判定的颜色测试视觉条件，不衡量复杂画面理解能力。
+
+```sh
+# macOS，重新构建上节的 stock-client 与当前 staged worker 后
+python3 verification/duplex-ab/vision-pair.py "${args[@]}" --output build/ab-vision
+```
+
+**M5 实测（每格一个 8 秒会话，并非长期视频基准）：** 两个引擎无图都答“画面是绿色的”（无画面时的猜测），红图均答“画面是红色的”，蓝图均答“画面是蓝色的”。六场均产生非静音 PCM。每个附图会话仅编码一次图像，无图的 B 与本次改动前相同输入的 8 个决定/文本和整个 WAV 字节一致。
+
+| 输入 | 上游 / B 首 PCM，自第一个输入可用起（s） | B 输入 → 对应 PCM P95（s） | B 稳态物理占用（MiB） |
+|---|---:|---:|---:|
+| 无图 | 2.09 / 2.14 | 1.14 | 3,614 |
+| 红图 | 2.20 / 2.48 | 1.54 | 4,879 |
+| 蓝图 | 2.22 / 2.51 | 1.56 | 4,879 |
+
+最终六场等待决策的输入峰值（含在途）均为 1。上游 PCM 回调没有输入 ID，因此不报告按输入归属的 PCM P95。附图时回复和语音长度也变了，不能把端到端差值都算作 VPM 耗时；此处 B 的 APM/VPM 依次执行，未开跨输入 overlap。另一个绑定时机对照：红图只放在问题的**第一秒**时，两侧均完成 8 次 Listen、没有语音；这是合法结果，不是丢图的证据。**不要用“有图却没讲话”判协议失败，也不要用“有回答”代替识色验证。** [逐场数据](vision-pair-m5.json)。
+
+另经实际 Swift `SessionSupervisor` 验证：损坏的 PNG 在 Encode 阶段报错，会话隔离并以 `outcome=failed` 结束，交付 0 帧；同一宿主随后启动新会话，正确回答红色并交付 55,680 帧可读 PCM。故障和重启后的正常 Runtime 轨迹均通过 TLC 重放。
+
 ### ANE 候选：只替换 Token2Mel 的 DiT estimator
 
 锁定上游已提供 `--t2w-coreml` 的 DiT 接口；保留 GGUF encoder、五步 Euler/CFG 和 HiFi-GAN。首个实验用 **独立的 stock 会话**，不混入 staged 的重叠开关或不同 prefill。已核对 [官方 GGUF 清单](https://huggingface.co/openbmb/MiniCPM-o-4_5-gguf/tree/47eeee5b877167846601d816a192f9a2ee62fc25) 没有 DiT Core ML 包，故用同一模型的官方 PyTorch 权重自行导出。定长 ABI 通过验证，上游真实 Q4_K_M 会话执行了 DiT `predict`，没有回退 GGUF。不是替换权重、模拟 ANE 或空跑编译。
@@ -131,3 +163,23 @@ python3 verification/duplex-ab/dit-ab.py --stock "$STOCK_COREML_BUILD/stock-clie
 | 稳态物理占用（MiB） | 3,212 [3,212, 3,215] | 3,992 [3,991, 3,993] |
 
 现阶段不替换默认 Metal 路径。Core ML 的稳定收益只出现在 Token2Mel 这一段，未转化成可见的首音改善，启动和内存反而增加。下一步先缩小 ANE 编译失败的模型边界、取得能归因到实际推理的硬件证据，再做固定真实张量的数值、听感、跨窗和尾部验收。能耗未测：本机无提权运行的 `powermetrics` 返回 `powermetrics must be invoked as the superuser`，CPU 秒不能代替焦耳数。
+
+#### ANE 编译边界：固定真实张量
+
+从同一公开 WAV 会话采集第 0、6 次预测（零基）的 8 个输入及 3 个 Core ML CPU-only 输出。有效 attention 历史分别为 302、358 帧；第二组已有非零 Euler timestep。C++ 抓取与 Python 在同包 CPU-only 上重放逐字节一致。Torch FP32 的融合与显式 attention 对这两组全部输出的相对 RMS 差不超过 **8.0×10⁻⁷**；两个 FP16 Core ML 导出在 CPU-only 上的相对 RMS 差不超过 **9.3×10⁻⁴**。这验证改写没有换权重或丢输入，不是整段语音等价证明。
+
+| DiT 图 | `CPUAndNeuralEngine` 观测 | 预测与 ANE 硬件区间相交 |
+|---|---|---:|
+| 16 blocks，600 cache，融合 SDPA | `ANECCompile() FAILED (11)`；`live input tensor … not used in network` | 0/25 |
+| 16 blocks，600 cache，显式 matmul/softmax | 同一上层失败；编译服务报 `Dim order` / `MirInfo` 传播失败 | 0/25 |
+| 16 blocks，384 cache，融合 SDPA | 只去掉全屏蔽尾部，两个 CPU-only 向量与裁剪后的原参考一致；仍报原来的 `live input tensor` 错误 | 0/25 |
+| 1 block，600 cache，融合 SDPA | 仍报 `live input tensor` 错误 | 0/25 |
+| 1 block，600 cache，显式 matmul/softmax | **未记录编译失败；硬件表记录了该模型名的 `AneInference Load: cached`** | 0/25 |
+
+CPU-only 负对照为 0/25。全深度的展开版确有 32 个 matmul、16 个 softmax、无 `scaledDotProductAttention`，所以不是导出器把消融重新融合掉。384-cache 请求 ANE 的配置虽返回 25 次结果，数值门槛 `max|Δ|≤0.07` **未通过**（最大 0.133），未降低门槛或重计。单 block 是保留真实首层权重、输入/输出投影的编译探针，不等价于 16 层语音模型。命名加载不等于预测执行，硬件轨也不是完整的进程归因；本轮没有确认任何 DiT 预测落到 ANE。下一步以单 block 展开版作为设备测量的起点，取得预测期间可归因的硬件信号，再增加 block 数，而不是直接改默认后端或继续盲调 cache 宽度。[逐张量与 trace 摘要](dit-boundary-m5.json)。
+
+复核入口（使用上节同一套 `STOCK_COREML_BUILD`、官方模型包及 Python 环境）：
+
+1. `python3 verification/duplex-ab/build-dit-probe.py --stock "$STOCK_COREML_BUILD" --output "$OUT/probe"` 生成独立 dylib。在运行 `stock-client` 的子进程环境中仅为诊断设置 `DYLD_LIBRARY_PATH="$OUT/probe"`、`OMNI_DIT_CAPTURE`（已存在空目录）、`OMNI_T2W_DIT_COMPUTE_UNITS=cpu`、`AB_DIT_MODEL="$DIT_MLMODELC"`；在上节公共测试 WAV 两帧后追加四帧静音，逐帧给 `next`。采集数据只留本地，不采集或提交私有麦克风内容。
+2. 在同一导出命令加 `--attention decomposed` 生成全深度展开版，编译后用 `dit-numerics.py --checkpoint "$FLOW_PT" --implementation "$DIT_PY" --vectors "$OMNI_DIT_CAPTURE" --fused "$DIT_MLMODELC" --decomposed "$MATH_MLMODELC" --report "$OUT/numerics.json"` 回放。`--cache-frames 384` 和 `--blocks 1` 仅用于独立 `llama-omni-test-t2w-dit-ane`，**不兼容生产会话的固定 16×600 缓冲**。前者须将 attention 输入/参考输出及掩码沿时间截到 384/440（确认被截输入全部为 `-10000` mask）；后者取头两个 CFG batch/cache 项，用对应单层 Torch FP32 输出作参考，不能拿 16 层输出作比较。
+3. 不设置 `OMNI_DIT_CAPTURE`，用诊断 dylib 对固定向量运行 `llama-omni-test-t2w-dit-ane --mlpkg MODEL.mlmodelc --vec-dir VECTORS/6 --repeat 25`，分别请求 CPU 和 CPU+ANE。用 `xctrace record --template 'Core ML' --instrument 'Points of Interest'` 记录；导出 `--toc`、`os-signpost` 和 `ane-hw-intervals`，用 `dit-trace.py TOC SIGNPOST_XML HW_XML` 检查进程内预测区间和硬件标签。重复导出的 signpost 按同一 PID、ID、类型及时刻去重。诊断记录不作为速度或功耗基准。

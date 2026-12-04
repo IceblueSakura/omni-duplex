@@ -4,6 +4,8 @@
 
 参考实现见 [`integrations/llama-cpp-omni/`](../integrations/llama-cpp-omni/)：原始 `JobToken` 随一次有界后台调用交回 owner，完成通过 `JobRetired` 结算；调度不委托给上游的 duplex session 或 worker。APM 使用上游同步读回，LLM/TTS 在返回前显式同步，Token2Wav 返回独立 host PCM。若已登记任务的安全完成无法确认，CLI 记录 `ReportFault` / `Quarantine` 后结束独立进程，不调用后端析构。它不是长期运行或设备恢复策略。
 
+当前原生计算目标 `omni_duplex` 与锁定的上游源分开编译。`DuplexLM` 直接交付拥有 token 与 hidden 的 `ConditionChunk`，不经上游语音线程队列；`common_params` 只留在私有上游适配层。`ModelBundle` 持有权重和参考音色特征，同一时刻只允许一个 `DuplexSession` 使用其可变上下文。正常结束并排空后清理 APM/LLM/TTS 与 Token2Wav 会话状态；下一轮从内存参考音色重新播种 APM，再预填充 LLM，不重载权重。P0 的 CLI 宿主仍每轮启动一个进程；这里的进程内复用不等同于 App/Helper 已具备常驻功能。
+
 ---
 
 ## 1. 单控制线程所有权
@@ -13,6 +15,7 @@
 - 后端工作线程、GPU 完成回调、UI 事件和音频设备线程不能直接调用或重入 `Runtime`，只能把完成消息或外部事件投递到控制线程的消息队列（mailbox）。
 - `Encode` 在控制内核中是一个聚合阶段：即使底层并行运行 VPM（视觉编码）和 APM（音频编码），也必须等两路编码及其结果搬运**全部完成**后，才上报这唯一一次 `CompleteEncode`。
 - `LLM`、`TTS`、`T2W` 各自的可变会话上下文同一时刻最多只允许一个在途任务，不得以“输入编号不同”为由并发访问同一个可变推理上下文。
+- turn 级滑窗由控制线程在 `CompleteLlm` / `JobRetired` 后且 `life == Active` 时调用；底层关闭隐式的逐次 decode 裁剪。暂停排空期间不裁剪 KV，恢复后可在下次 LLM 任务派发前补做这项检查。KV 移动只涉及系统前缀后的已登记位置，不清 TTS 缓存。
 - 实验开关 `--overlap-encode` 只允许独立的 APM 在上一单元 CPU 声码器计算期间开始，至多提前接纳一个输入。Encode 不切换输出代次；旧代次 Encode 安全返回后，已接纳输入仍按顺序进入当前代次的 LLM。T2W 的 token、完成及 PCM 与预取的 embedding 不共用存储，LLM、TTS、T2W 及播放提交仍按原顺序执行。
 - `enabled_events()` 仅用于查询当前协议前置条件允许哪些事件。列表中出现 `Complete*` 只表示“若后端此刻已完成，内核允许接收该完成事件”，真实调度器必须以可信后端通知为依据，而不能凭此列表伪造完成。
 

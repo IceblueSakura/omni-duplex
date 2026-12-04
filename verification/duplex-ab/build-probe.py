@@ -20,14 +20,9 @@ def once(source, anchor, replacement):
 def build(tree, out, staged):
     out.mkdir()
     entries = json.loads((tree / 'compile_commands.json').read_text())
-    key = '/omni_staged_engine.cpp' if staged else '/omni.cpp'
+    key = '/omni_private_overlay.cpp' if staged else '/omni.cpp'
     entry, = (e for e in entries if e['file'].endswith(key))
-    # The generated staged TU includes an upstream overlay followed by engine.inc.
-    original = Path(entry['file'])
-    source = original.read_text()
-    if staged:
-        overlay = tree / 'omni_private_overlay.cpp'
-        source = once(source, f'#include "{overlay}"', overlay.read_text())
+    source = Path(entry['file']).read_text()
     source = '''#include <cstdio>
 #include <cstdlib>
 // Recording is mandatory: a failed or missing dump must not look like equality.

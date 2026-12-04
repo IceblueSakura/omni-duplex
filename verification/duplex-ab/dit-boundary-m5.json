@@ -1,0 +1,300 @@
+{
+  "platform": "Apple M5 32 GiB, macOS 27.3, Xcode Instruments 27.2",
+  "reference": "two real stock-session calls from public WAV fixtures; full fused Core ML CPU-only capture and PyTorch FP32",
+  "valid_attention_history_frames": [
+    302,
+    358
+  ],
+  "trace_uses_capture_call_zero_based": 6,
+  "diagnostic_trace_runs": {
+    "cpu-fused": {
+      "ane_compile_failed_11": false,
+      "compiler_diagnostic": null,
+      "upstream_test_tolerance_passed": true,
+      "max_absolute_differences": [
+        0,
+        0,
+        0
+      ],
+      "predict_intervals": 25,
+      "predictions_intersecting_any_ane_row": 0,
+      "ane_labels": {},
+      "intersecting_ane_labels": {}
+    },
+    "ane-fused": {
+      "ane_compile_failed_11": true,
+      "compiler_diagnostic": "live input tensor not used in network",
+      "upstream_test_tolerance_passed": true,
+      "max_absolute_differences": [
+        0.10156,
+        0.13086,
+        0.13293
+      ],
+      "predict_intervals": 25,
+      "predictions_intersecting_any_ane_row": 0,
+      "ane_labels": {
+        "Neural Engine Compile (QoS=Default)": 1,
+        "ModelName: ModelBundleName: ModelPath: Load: cached": 18,
+        "main_image__Op1_AneInference Load: cached": 1
+      },
+      "intersecting_ane_labels": {}
+    },
+    "ane-math": {
+      "ane_compile_failed_11": true,
+      "compiler_diagnostic": "Dim order propogation fails / MirInfo propogation fails",
+      "upstream_test_tolerance_passed": true,
+      "max_absolute_differences": [
+        0.10938,
+        0.13086,
+        0.13574
+      ],
+      "predict_intervals": 25,
+      "predictions_intersecting_any_ane_row": 0,
+      "ane_labels": {
+        "Neural Engine Compile (QoS=Default)": 1,
+        "ModelName: ModelBundleName: ModelPath: Load: cached": 19,
+        "main_image__Op1_AneInference Load: cached": 2
+      },
+      "intersecting_ane_labels": {}
+    },
+    "cache384-ane": {
+      "ane_compile_failed_11": true,
+      "compiler_diagnostic": "live input tensor not used in network",
+      "upstream_test_tolerance_passed": false,
+      "max_absolute_differences": [
+        0.10156,
+        0.13086,
+        0.13293
+      ],
+      "predict_intervals": 25,
+      "predictions_intersecting_any_ane_row": 0,
+      "ane_labels": {
+        "Neural Engine Compile (QoS=Default)": 1,
+        "ModelName: ModelBundleName: ModelPath: Load: cached": 17
+      },
+      "intersecting_ane_labels": {}
+    },
+    "block1-fused": {
+      "ane_compile_failed_11": true,
+      "compiler_diagnostic": "live input tensor not used in network",
+      "upstream_test_tolerance_passed": true,
+      "max_absolute_differences": [
+        0.038719,
+        0.057339,
+        0.036664
+      ],
+      "predict_intervals": 25,
+      "predictions_intersecting_any_ane_row": 0,
+      "ane_labels": {
+        "Neural Engine Compile (QoS=Default)": 1,
+        "ModelName: ModelBundleName: ModelPath: Load: cached": 2
+      },
+      "intersecting_ane_labels": {}
+    },
+    "block1-decomposed": {
+      "ane_compile_failed_11": false,
+      "compiler_diagnostic": null,
+      "upstream_test_tolerance_passed": true,
+      "max_absolute_differences": [
+        0.031466,
+        0.057339,
+        0.038129
+      ],
+      "predict_intervals": 25,
+      "predictions_intersecting_any_ane_row": 0,
+      "ane_labels": {
+        "Neural Engine Compile (QoS=Default)": 1,
+        "block1-decomposed_main__Op1_AneInference Load: cached": 1
+      },
+      "intersecting_ane_labels": {}
+    }
+  },
+  "real_vector_numerics": {
+    "0": {
+      "flow_timestep": [
+        0,
+        0
+      ],
+      "diffs": {
+        "torch_fused_vs_decomposed": {
+          "feat": {
+            "max_abs": 0.0000057220458984375,
+            "rms": 9.428428537223185e-7,
+            "rel_rms": 1.7500782646643717e-7
+          },
+          "cnn_cache_out": {
+            "max_abs": 0.000006288290023803711,
+            "rms": 4.2217597870835386e-7,
+            "rel_rms": 6.574916195918869e-7
+          },
+          "att_cache_out": {
+            "max_abs": 0.000009655952453613281,
+            "rms": 1.7656372158479982e-7,
+            "rel_rms": 2.0616871102783277e-7
+          }
+        },
+        "cpp_capture_vs_coreml_fused": {
+          "feat": {
+            "max_abs": 0,
+            "rms": 0,
+            "rel_rms": 0
+          },
+          "cnn_cache_out": {
+            "max_abs": 0,
+            "rms": 0,
+            "rel_rms": 0
+          },
+          "att_cache_out": {
+            "max_abs": 0,
+            "rms": 0,
+            "rel_rms": 0
+          }
+        },
+        "coreml_fused_vs_decomposed": {
+          "feat": {
+            "max_abs": 0,
+            "rms": 0,
+            "rel_rms": 0
+          },
+          "cnn_cache_out": {
+            "max_abs": 0,
+            "rms": 0,
+            "rel_rms": 0
+          },
+          "att_cache_out": {
+            "max_abs": 0,
+            "rms": 0,
+            "rel_rms": 0
+          }
+        },
+        "torch_fused_vs_coreml_fused": {
+          "feat": {
+            "max_abs": 0.10421466827392578,
+            "rms": 0.016232923586656754,
+            "rel_rms": 0.0030131094093578874
+          },
+          "cnn_cache_out": {
+            "max_abs": 0.06724834442138672,
+            "rms": 0.004211068046757618,
+            "rel_rms": 0.00655826501248429
+          },
+          "att_cache_out": {
+            "max_abs": 0.06873893737792969,
+            "rms": 0.0019440273730725705,
+            "rel_rms": 0.0022699885011015757
+          }
+        },
+        "torch_fused_vs_coreml_decomposed": {
+          "feat": {
+            "max_abs": 0.10421466827392578,
+            "rms": 0.016232923586656754,
+            "rel_rms": 0.0030131094093578874
+          },
+          "cnn_cache_out": {
+            "max_abs": 0.06724834442138672,
+            "rms": 0.004211068046757618,
+            "rel_rms": 0.00655826501248429
+          },
+          "att_cache_out": {
+            "max_abs": 0.06873893737792969,
+            "rms": 0.0019440273730725705,
+            "rel_rms": 0.0022699885011015757
+          }
+        }
+      }
+    },
+    "6": {
+      "flow_timestep": [
+        0.04894348233938217,
+        0.04894348233938217
+      ],
+      "diffs": {
+        "torch_fused_vs_decomposed": {
+          "feat": {
+            "max_abs": 0.000005245208740234375,
+            "rms": 0.0000010431183126640378,
+            "rel_rms": 2.0604217148226752e-7
+          },
+          "cnn_cache_out": {
+            "max_abs": 0.000014543533325195312,
+            "rms": 5.071500493968716e-7,
+            "rel_rms": 7.954545966032677e-7
+          },
+          "att_cache_out": {
+            "max_abs": 0.000012755393981933594,
+            "rms": 2.1397292360568202e-7,
+            "rel_rms": 2.2429038647733605e-7
+          }
+        },
+        "cpp_capture_vs_coreml_fused": {
+          "feat": {
+            "max_abs": 0,
+            "rms": 0,
+            "rel_rms": 0
+          },
+          "cnn_cache_out": {
+            "max_abs": 0,
+            "rms": 0,
+            "rel_rms": 0
+          },
+          "att_cache_out": {
+            "max_abs": 0,
+            "rms": 0,
+            "rel_rms": 0
+          }
+        },
+        "coreml_fused_vs_decomposed": {
+          "feat": {
+            "max_abs": 0.0234375,
+            "rms": 0.003854959833100825,
+            "rel_rms": 0.0007616587471605535
+          },
+          "cnn_cache_out": {
+            "max_abs": 0.013671875,
+            "rms": 0.0005875020771679984,
+            "rel_rms": 0.0009218161811815999
+          },
+          "att_cache_out": {
+            "max_abs": 0.03515625,
+            "rms": 0.00030300233652184367,
+            "rel_rms": 0.0003176149749774368
+          }
+        },
+        "torch_fused_vs_coreml_fused": {
+          "feat": {
+            "max_abs": 0.09122276306152344,
+            "rms": 0.016692036045191358,
+            "rel_rms": 0.0032970980486651744
+          },
+          "cnn_cache_out": {
+            "max_abs": 0.10684967041015625,
+            "rms": 0.005261249765168504,
+            "rel_rms": 0.008252163860692241
+          },
+          "att_cache_out": {
+            "max_abs": 0.10642720758914948,
+            "rms": 0.0021741347928611408,
+            "rel_rms": 0.002278968407438721
+          }
+        },
+        "torch_fused_vs_coreml_decomposed": {
+          "feat": {
+            "max_abs": 0.09122276306152344,
+            "rms": 0.016603397869431,
+            "rel_rms": 0.0032795897737282224
+          },
+          "cnn_cache_out": {
+            "max_abs": 0.10684967041015625,
+            "rms": 0.0052676193650405155,
+            "rel_rms": 0.008262154449281833
+          },
+          "att_cache_out": {
+            "max_abs": 0.10642720758914948,
+            "rms": 0.002173590970493835,
+            "rel_rms": 0.0022783983627485674
+          }
+        }
+      }
+    }
+  }
+}

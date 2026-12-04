@@ -17,6 +17,7 @@
 #include <future>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -25,6 +26,10 @@
 
 #if defined(__APPLE__)
 #include <unistd.h>
+#endif
+
+#ifdef OMNI_SESSION_FIXTURE
+namespace omni::staged { void configure_fixture(const std::filesystem::path&); }
 #endif
 
 namespace {
@@ -44,29 +49,39 @@ enum class Interrupt { None, T2W, Render };
 struct Options {
     fs::path model;
     fs::path reference;
-    fs::path output;
-    std::vector<std::string> inputs;
+    fs::path debug_record_dir;
+    std::vector<FileUnit> inputs;
     Interrupt interrupt = Interrupt::None;
     int startup_listen = 3;
     int gpu_layers = 99;
     std::string vocoder_device = "gpu:0";
     bool streaming = false;
     bool overlap_encode = false;
+    bool rolling_ledger = false;
     bool play = false;
     int mic_units = 0;
+    SlidingWindow window;
 };
 
-constexpr auto help = R"(Usage: omni_audio_run --model LLM.gguf --reference VOICE.wav (--input CHUNK.wav | --mic N) --output NEW_DIR [options]
+constexpr auto help = R"(Usage: omni_audio_run --model LLM.gguf --reference VOICE.wav (--input CHUNK.wav | --mic N) [options]
 
 Process audio units in order; repeat --input for successive WAV chunks.
-Create runtime.ndjson, runtime.cfg and (if PCM is accepted) reply.wav in NEW_DIR.
+No recording files are created by default.
 
+  --debug-record-dir DIR  Create a new directory with runtime.ndjson, runtime.cfg
+                          and accepted reply.wav. --output is a P0 compatibility alias.
+  --rolling-ledger        Use the production ledger even when recording; omit TLC files.
   --startup-listen N       Initial forced Listen units (default: 3)
+  --image FRAME.png       Attach one still image to the preceding --input (overview only)
+  --force-listen          Force the preceding file unit to Listen without sampling
+  --kv-high-water N       Enable turn-based KV sliding; also set --kv-low-water N.
+                          Default for non-recorded runs: context size minus 256
+                          tokens, then trim by at least 512 tokens.
   --stream                Preserve speech state across file inputs
   --overlap-encode        Experimental: admit one next unit during CPU vocoder compute
   --session ID            First option only: supervised process, NDJSON commands/events.
-                          File inputs wait for next. See docs/session-protocol.md.
-  --mic N                 Capture N one-second units and play replies on macOS (1–60)
+                          Requires --debug-record-dir for WAV delivery. File inputs wait for next.
+  --mic N                 Capture up to N one-second units and play replies on macOS
   --play                  Play accepted file-input replies on the default macOS output
   --interrupt t2w|render   Interrupt the first reply before observing T2W completion
                            or between audio dequeue and commit, respectively
@@ -78,8 +93,8 @@ While a macOS live run is active, send SIGUSR1 to the printed PID to interrupt
 unplayed speech. Ctrl-C stops capture after the current admitted input; use headphones.
 
 Examples:
-  omni_audio_run --model /models/MiniCPM-o-4_5-Q4_K_M.gguf --reference voice.wav --input question.wav --input silence.wav --startup-listen 0 --output run
-  omni_audio_run --model /models/MiniCPM-o-4_5-Q4_K_M.gguf --reference voice.wav --mic 15 --output live
+  omni_audio_run --model /models/MiniCPM-o-4_5-Q4_K_M.gguf --reference voice.wav --input question.wav --input silence.wav --startup-listen 0 --debug-record-dir run
+  omni_audio_run --model /models/MiniCPM-o-4_5-Q4_K_M.gguf --reference voice.wav --mic 15
 )";
 
 int nonnegative(std::string_view value, std::string_view flag) {
@@ -97,31 +112,55 @@ Options parse(int argc, char** argv, int first) {
         const std::string_view flag = argv[i];
         if (flag == "--stream") { options.streaming = true; continue; }
         if (flag == "--overlap-encode") { options.overlap_encode = true; continue; }
+        if (flag == "--rolling-ledger") { options.rolling_ledger = true; continue; }
         if (flag == "--play") { options.play = true; continue; }
+        if (flag == "--force-listen") {
+            if (options.inputs.empty()) throw std::invalid_argument("--force-listen requires a preceding --input");
+            options.inputs.back().flags.force_listen = true;
+            continue;
+        }
         if (i + 1 >= argc || std::string_view(argv[i + 1]).starts_with("--")) {
             throw std::invalid_argument("missing value for " + std::string(flag));
         }
         const std::string_view value = argv[++i];
         if (flag == "--model") options.model = value;
         else if (flag == "--reference") options.reference = value;
-        else if (flag == "--output") options.output = value;
-        else if (flag == "--input") options.inputs.emplace_back(value);
+        else if (flag == "--debug-record-dir" || flag == "--output") {
+            if (value.empty() || !options.debug_record_dir.empty())
+                throw std::invalid_argument("provide exactly one nonempty debug recording directory");
+            options.debug_record_dir = value;
+        }
+        else if (flag == "--input") options.inputs.push_back({.wav = std::string(value)});
+        else if (flag == "--image") {
+            if (value.empty() || options.inputs.empty() || !options.inputs.back().image.empty())
+                throw std::invalid_argument("--image requires one preceding --input without an image");
+            options.inputs.back().image = value;
+        }
         else if (flag == "--mic") {
             options.mic_units = nonnegative(value, flag);
-            if (options.mic_units == 0 || options.mic_units > 60) throw std::invalid_argument("--mic expects 1–60 one-second units");
+            if (options.mic_units == 0) throw std::invalid_argument("--mic requires at least one one-second unit");
             options.play = options.streaming = true;
         }
         else if (flag == "--startup-listen") options.startup_listen = nonnegative(value, flag);
+        else if (flag == "--kv-high-water" || flag == "--kv-low-water") {
+            const auto tokens = nonnegative(value, flag);
+            if (tokens == 0) throw std::invalid_argument("KV watermarks must be positive");
+            (flag == "--kv-high-water" ? options.window.high_water_tokens : options.window.low_water_tokens) = tokens;
+        }
         else if (flag == "--gpu-layers") options.gpu_layers = nonnegative(value, flag);
         else if (flag == "--vocoder-device") options.vocoder_device = value;
         else if (flag == "--interrupt" && value == "t2w") options.interrupt = Interrupt::T2W;
         else if (flag == "--interrupt" && value == "render") options.interrupt = Interrupt::Render;
         else throw std::invalid_argument("unknown option or invalid value: " + std::string(flag) + " " + std::string(value));
     }
-    if (options.model.empty() || options.reference.empty() || options.output.empty() ||
+    if (options.model.empty() || options.reference.empty() ||
         options.inputs.empty() == (options.mic_units == 0)) {
-        throw std::invalid_argument("--model, --reference, --output, and exactly one of --input or --mic are required");
+        throw std::invalid_argument("--model, --reference, and exactly one of --input or --mic are required");
     }
+    if (first == 3 && options.debug_record_dir.empty())
+        throw std::invalid_argument("P0 --session requires --debug-record-dir for WAV delivery");
+    if ((options.window.high_water_tokens == 0) != (options.window.low_water_tokens == 0))
+        throw std::invalid_argument("provide both --kv-high-water and --kv-low-water");
 #if !defined(__APPLE__)
     if (options.play) throw std::invalid_argument("--mic and --play require a macOS CoreAudio build");
 #endif
@@ -133,16 +172,18 @@ std::string input_file(const fs::path& path) {
     return fs::absolute(path).string();
 }
 
-EngineConfig engine_config(const Options& options) {
+BundleConfig bundle_config(const Options& options) {
     const auto root = fs::absolute(options.model).parent_path();
+    const bool visual = std::any_of(options.inputs.begin(), options.inputs.end(), [](const FileUnit& u) { return !u.image.empty(); });
+    if (visual && options.overlap_encode) throw std::invalid_argument("--overlap-encode is currently audio-only");
     (void)input_file(root / "tts/MiniCPM-o-4_5-projector-F16.gguf");
     for (const auto* file : {"encoder.gguf", "flow_matching.gguf", "flow_extra.gguf", "prompt_cache.gguf", "hifigan2.gguf"}) {
         (void)input_file(root / "token2wav-gguf" / file);
     }
-    return {input_file(options.model), input_file(root / "audio/MiniCPM-o-4_5-audio-F16.gguf"),
-            input_file(root / "tts/MiniCPM-o-4_5-tts-F16.gguf"), input_file(options.reference),
-            fs::absolute(options.output / "upstream").string(), options.startup_listen,
-            options.gpu_layers, options.vocoder_device, options.streaming};
+    return {.model = input_file(options.model), .audio_model = input_file(root / "audio/MiniCPM-o-4_5-audio-F16.gguf"),
+            .tts_model = input_file(root / "tts/MiniCPM-o-4_5-tts-F16.gguf"), .voice = input_file(options.reference),
+            .gpu_layers = options.gpu_layers, .vocoder_device = options.vocoder_device,
+            .vision_model = visual ? input_file(root / "vision/MiniCPM-o-4_5-vision-F16.gguf") : ""};
 }
 
 std::ofstream output_file(const fs::path& path) {
@@ -157,7 +198,6 @@ std::ofstream output_file(const fs::path& path) {
 class ReplyWave {
 public:
     explicit ReplyWave(fs::path path) : path_(std::move(path)) {}
-    std::size_t frames() const { return frames_; }
     void append(const std::vector<float>& samples) {
         if (samples.size() > (std::numeric_limits<std::uint32_t>::max() - 36) / 2 - frames_)
             throw std::runtime_error("PCM is too large for RIFF/WAV");
@@ -191,14 +231,18 @@ class LlamaBackend final : public BackendPort {
     };
 
 public:
-    LlamaBackend(RuntimeId id, const std::vector<std::string>& inputs, Id count, const EngineConfig& config,
-                 bool overlap_encode)
-        : id_(id), inputs_(inputs), count_(count), engine_(config), streaming_(config.streaming),
+    LlamaBackend(RuntimeId id, const std::vector<FileUnit>& inputs, Id count, ModelBundle& bundle,
+                 const SessionConfig& config, bool overlap_encode)
+        : id_(id), inputs_(inputs), count_(count), session_(bundle, config), streaming_(config.streaming),
           overlap_encode_(overlap_encode) {}
 
     void capture(std::vector<std::int16_t> unit) { capture_ = std::move(unit); }
 
-    bool open_turn() const { return engine_.open_turn(epoch_); }
+    bool open_turn() const { return session_.open_turn(epoch_); }
+    std::optional<KvTelemetry> maintain_kv() { return session_.maintain_kv(); }
+    bool forcing_listen() const { return force_listen_; }
+    void set_force_listen(bool enabled) { force_listen_ = enabled; }
+    void set_listen_prob_scale(float scale) { listen_prob_scale_ = scale; }
     void prepare_tail(Id id) {
         payload_ = Decoded{.speaks = true, .listen = true, .finish_turn = true};
         payload_id_ = id;
@@ -222,7 +266,7 @@ public:
             }
             line.work = std::async(std::launch::async, [this, job]() -> Payload {
                 // APM is input state: it neither reads nor switches the acoustic epoch.
-                return inputs_.empty() ? engine_.encode(capture_) : engine_.encode(inputs_[job.id - 1]);
+                return inputs_.empty() ? session_.encode(capture_) : session_.encode(inputs_[job.id - 1]);
             });
         } else {
             if (encode_.token) return SubmitStatus::CapacityExceeded;
@@ -231,12 +275,17 @@ public:
                 return SubmitStatus::Invalid;
             }
             vocoder_started_.store(false, std::memory_order_relaxed);
-            line.work = std::async(std::launch::async, [this, job]() -> Payload {
-                engine_.enter_epoch(job.epoch);
+            line.work = std::async(std::launch::async, [this, job, force_listen = force_listen_, scale = listen_prob_scale_]() -> Payload {
+                session_.enter_epoch(job.epoch);
                 switch (job.stage) {
-                    case Stage::LLM: return engine_.decode(*encoded_, job.id == count_);
-                    case Stage::TTS: return engine_.synthesize(std::get<Decoded>(payload_));
-                    case Stage::T2W: return engine_.waveform(std::get<Tokens>(payload_),
+                    case Stage::LLM: {
+                        auto flags = inputs_.empty() ? UnitFlags{} : inputs_[job.id - 1].flags;
+                        flags.force_listen = flags.force_listen || force_listen;
+                        session_.set_listen_prob_scale(scale);
+                        return session_.decode(*encoded_, job.id == count_, flags);
+                    }
+                    case Stage::TTS: return session_.synthesize(std::get<Decoded>(payload_));
+                    case Stage::T2W: return session_.waveform(std::get<Tokens>(payload_),
                                                             overlap_encode_ ? &vocoder_started_ : nullptr);
                     case Stage::Encode: break;
                 }
@@ -273,6 +322,7 @@ public:
     }
 
     bool wait_activity(Stage stage) { return lane(stage).work.wait_for(5ms) == std::future_status::ready; }
+    bool encode_pending() const { return encode_.token.has_value(); }
     bool vocoder_started() const { return vocoder_started_.load(std::memory_order_relaxed); }
 
     void retire(const JobToken& token) {
@@ -287,12 +337,14 @@ public:
 private:
     Lane& lane(Stage stage) { return stage == Stage::Encode ? encode_ : speech_; }
     RuntimeId id_;
-    const std::vector<std::string>& inputs_;
+    const std::vector<FileUnit>& inputs_;
     Id count_;
     std::vector<std::int16_t> capture_;
-    Engine engine_;
+    DuplexSession session_;
     bool streaming_;
     bool overlap_encode_;
+    bool force_listen_ = false;
+    float listen_prob_scale_ = 1.0f;
     std::atomic_bool vocoder_started_{};
     std::optional<Encoded> encoded_;
     Payload payload_;
@@ -303,22 +355,32 @@ private:
     Lane speech_, encode_;
 };
 
-void run(const Options& options, const EngineConfig& engine, SessionWire* wire) {
+void run(const Options& options, const BundleConfig& bundle_args, SessionWire* wire) {
+    const Id unit_limit = options.mic_units ? static_cast<Id>(options.mic_units) : options.inputs.size();
     Config config;
-    config.num_inputs = options.mic_units ? static_cast<Id>(options.mic_units) : options.inputs.size();
+    config.rolling = options.rolling_ledger || options.debug_record_dir.empty();
+    if (!config.rolling) config.num_inputs = unit_limit;
     if (options.play || wire) config.interrupt_budget = 60;
+    if (wire && !options.mic_units) config.suspend_budget = 60;
     config.input_capacity = 1;
     config.max_jobs = options.overlap_encode ? 2 : 1;
     config.allow_faults = true;
     Runtime runtime(config);
-    auto trace = output_file(options.output / "runtime.ndjson");
-    {
-        auto cfg = output_file(options.output / "runtime.cfg");
+    std::optional<std::ofstream> trace;
+    std::optional<ReplyWave> reply;
+    if (!options.debug_record_dir.empty()) reply.emplace(options.debug_record_dir / "reply.wav");
+    if (!config.rolling) {
+        trace.emplace(output_file(options.debug_record_dir / "runtime.ndjson"));
+        auto cfg = output_file(options.debug_record_dir / "runtime.cfg");
         write_model_config(cfg, config);
         cfg.close();
+        write_snapshot(*trace, runtime.snapshot());
     }
-    write_snapshot(trace, runtime.snapshot());
-    LlamaBackend backend(runtime.runtime_id(), options.inputs, config.num_inputs, engine, options.overlap_encode);
+    ModelBundle bundle(bundle_args);
+    SessionConfig session_args{.startup_listen = options.startup_listen, .streaming = options.streaming};
+    if (config.rolling || options.window.high_water_tokens > 0) session_args.sliding_window = options.window;
+    LlamaBackend backend(runtime.runtime_id(), options.inputs, unit_limit, bundle,
+                         session_args, options.overlap_encode);
     std::unique_ptr<AudioDevice> device;
     if (options.play) {
 #if defined(__APPLE__)
@@ -331,9 +393,9 @@ void run(const Options& options, const EngineConfig& engine, SessionWire* wire) 
         device = std::make_unique<AudioDevice>(options.mic_units > 0, /*playback=*/true);
         std::cout << "audio_ready=CoreAudio capture=" << (options.mic_units > 0) << " playback=1\n" << std::flush;
     }
-    ReplyWave reply(options.output / "reply.wav");
-    std::size_t accepted = 0, dropped = 0, stale_t2w = 0;
+    std::size_t accepted = 0, accepted_frames = 0, dropped = 0, stale_t2w = 0;
     bool next_input = false;
+    Id requested_input = 0;
     bool sealed = false;
 
     const auto apply = [&](const Event& event) {
@@ -342,10 +404,12 @@ void run(const Options& options, const EngineConfig& engine, SessionWire* wire) 
         // Cut queued playback immediately after the transition commits. A slow
         // diagnostic sink must not delay invalidation of the software ring.
         if (device && (std::holds_alternative<events::UserInterrupt>(event) ||
+                       std::holds_alternative<events::BeginSuspend>(event) ||
                        std::holds_alternative<events::ReportFault>(event))) device->invalidate_playback();
-        const auto snapshot = runtime.snapshot();
-        write_snapshot(trace, snapshot);
-        if (wire) trace.flush(); // a forcibly stopped worker retains its last actual transition
+        if (trace) {
+            write_snapshot(*trace, runtime.snapshot());
+            if (wire) trace->flush(); // a forcibly stopped worker retains its last actual transition
+        }
         for (const auto& effect : result.effects) {
             std::visit([&](const auto& item) {
                 using T = std::decay_t<decltype(item)>;
@@ -361,8 +425,9 @@ void run(const Options& options, const EngineConfig& engine, SessionWire* wire) 
                 } else if constexpr (std::is_same_v<T, effects::AudioAccepted>) {
                     const auto& pcm = std::get<Pcm>(backend.payload()).samples;
                     if (device) device->play(pcm);
-                    const auto offset = reply.frames();
-                    reply.append(pcm);
+                    const auto offset = accepted_frames;
+                    if (reply) reply->append(pcm);
+                    accepted_frames += pcm.size();
                     if (wire) wire->emit("audio", {{"id", item.audio.id}, {"epoch", item.audio.accepted_epoch},
                         {"offset_frames", offset}, {"frames", pcm.size()}, {"final", std::get<Pcm>(backend.payload()).final}});
                     ++accepted;
@@ -375,21 +440,55 @@ void run(const Options& options, const EngineConfig& engine, SessionWire* wire) 
 
     const auto interrupt = [&] {
         const auto state = runtime.snapshot().state;
-        if (state.life == Life::Active && state.interrupts < config.interrupt_budget) {
+        if (state.life == Life::Active && (config.rolling || state.interrupts < config.interrupt_budget)) {
             apply(events::UserInterrupt{});
             if (wire) wire->emit("interrupted", {{"epoch", state.epoch + 1}});
-        } else if (wire) wire->emit("rejected", {{"reason", "interrupt unavailable"}});
+            return true;
+        }
+        if (wire) wire->emit("rejected", {{"reason", "interrupt unavailable"}});
+        return false;
     };
     const auto service_controls = [&] {
         if (device) device->check();
         if (interrupt_requested.exchange(false, std::memory_order_relaxed)) interrupt();
-        if (wire) wire->poll([&](const std::string& op) {
+        if (wire) wire->poll([&](const std::string& op, const nlohmann::json& record) {
+            const auto state = runtime.snapshot().state;
             if (op == "finish") {
                 if (!stop_requested.exchange(true)) {
                     wire->emit("finishing");
                 }
-            } else if (op == "interrupt" && !stop_requested) interrupt();
-            else if (op == "next" && !options.mic_units && !next_input && !stop_requested) {
+            } else if (op == "interrupt" && !stop_requested) {
+                interrupt();
+            } else if ((op == "force_listen_on" || op == "force_listen_off") && !stop_requested && state.life == Life::Active) {
+                const bool enabled = op == "force_listen_on";
+                const bool cancel = enabled && !backend.forcing_listen();
+                if (cancel && !interrupt()) return;
+                backend.set_force_listen(enabled);
+                wire->emit("force_listen", {{"enabled", enabled}, {"epoch", state.epoch + (cancel ? 1 : 0)}});
+            } else if (op == "update_runtime_params" && !stop_requested && state.life == Life::Active) {
+                const auto value = record.find("listen_prob_scale");
+                const double scale = value != record.end() && value->is_number() ? value->get<double>() : -1;
+                if (!(scale >= 0 && scale <= max_listen_prob_scale)) {
+                    wire->emit("rejected", {{"reason", "listen_prob_scale must be a number in [0, 8]"}});
+                    return;
+                }
+                const auto effective = static_cast<float>(scale);
+                backend.set_listen_prob_scale(effective);
+                wire->emit("runtime_params", {{"listen_prob_scale", effective}, {"epoch", state.epoch}});
+            } else if (op == "suspend" && !options.mic_units && !stop_requested && state.life == Life::Active &&
+                     (config.rolling || state.suspends < config.suspend_budget)) {
+                apply(events::BeginSuspend{});
+                next_input = false;
+                requested_input = 0; // new credit will be published after Resume
+                wire->emit("suspending", {{"epoch", state.epoch + 1}});
+            } else if (op == "resume" && !stop_requested && state.life == Life::Suspended) {
+                apply(events::Resume{});
+                // Service any maintenance deferred during Draining before
+                // dispatching another LLM writer.
+                backend.maintain_kv();
+                wire->emit("resumed", {{"epoch", state.epoch}});
+            } else if (op == "next" && !options.mic_units && !next_input && !stop_requested &&
+                       state.life == Life::Active && requested_input != 0) {
                 next_input = true;
             } else {
                 wire->emit("rejected", {{"reason", "command unavailable"}});
@@ -401,7 +500,6 @@ void run(const Options& options, const EngineConfig& engine, SessionWire* wire) 
     bool interrupted = false;
     std::size_t captured_units = 0;
     int mic_peak = 0;
-    Id requested_input = 0;
     std::vector<std::int16_t> mic_unit(options.mic_units ? capture_rate : 0);
 
     const auto request_input = [&](Id id, bool prefetch) {
@@ -415,17 +513,18 @@ void run(const Options& options, const EngineConfig& engine, SessionWire* wire) 
         }
     };
     const auto admit = [&](Id id) {
-        if (stop_requested) return false;
+        if (stop_requested || runtime.snapshot().state.life != Life::Active) return false;
         if (options.mic_units) {
             if (!device->read_unit(mic_unit)) return false;
             for (auto sample : mic_unit) mic_peak = std::max(mic_peak, std::abs(static_cast<int>(sample)));
             backend.capture(std::move(mic_unit));
             mic_unit.resize(capture_rate);
             ++captured_units;
-            if (id == config.num_inputs) device->stop_capture();
+            if (id == unit_limit) device->stop_capture();
         } else if (wire && !std::exchange(next_input, false)) {
             return false;
         }
+        requested_input = 0;
         apply(events::AdmitInput{});
         apply(events::StartEncode{});
         return true;
@@ -440,18 +539,37 @@ void run(const Options& options, const EngineConfig& engine, SessionWire* wire) 
         apply(completion_event(done));
         return done;
     };
+    const auto pause_at_boundary = [&] {
+        const auto state = runtime.snapshot().state;
+        if (state.life == Life::Draining) {
+            // Speech and render are already settled at this boundary. Retire
+            // a prefetched Encode too, but keep its embedding for Resume.
+            if (backend.encode_pending()) finish_job(Stage::Encode);
+            apply(events::CompleteSuspend{});
+            wire->emit("suspended", {{"epoch", state.epoch}});
+        }
+        while (runtime.snapshot().state.life == Life::Suspended) {
+            if (stop_requested) return false;
+            service_controls();
+            if (!stop_requested && runtime.snapshot().state.life == Life::Suspended) std::this_thread::sleep_for(5ms);
+        }
+        return true;
+    };
 
     try {
         apply(events::InitSystem{});
         if (wire) wire->emit("ready");
-        for (Id id = 1; id <= config.num_inputs; ++id) {
+        for (Id id = 1; id <= unit_limit; ++id) {
             service_controls();
+            if (!pause_at_boundary()) break;
             bool admitted = runtime.snapshot().state.admitted == id;
             if (!admitted && !stop_requested) {
                 request_input(id, false);
                 const auto deadline = std::chrono::steady_clock::now() + 5s;
                 while (!stop_requested && !(admitted = admit(id))) {
                     service_controls();
+                    if (!pause_at_boundary()) break;
+                    if (requested_input == 0) request_input(id, false);
                     if (options.mic_units && std::chrono::steady_clock::now() >= deadline) {
                         throw std::runtime_error("no full microphone unit in 5 seconds; verify input device and permission");
                     }
@@ -465,18 +583,36 @@ void run(const Options& options, const EngineConfig& engine, SessionWire* wire) 
                 sealed = true;
                 if (wire) wire->emit("tail", {{"id", id}, {"epoch", runtime.snapshot().state.epoch}});
             } else {
-                finish_job(Stage::Encode);
+                if (backend.encode_pending()) finish_job(Stage::Encode);
+                if (!pause_at_boundary()) break;
                 apply(events::StartLlm{});
                 const auto llm = finish_job(Stage::LLM);
                 const auto& decoded = std::get<Decoded>(backend.payload());
-                if (llm.token.job.epoch == runtime.snapshot().state.epoch) {
+                const auto state = runtime.snapshot().state;
+                // CompleteLlm has retired the GPU writer. Do not shift KV in
+                // Draining/Suspended or from the worker while it still owns KV.
+                const auto kv = state.life == Life::Active ? backend.maintain_kv() : std::nullopt;
+                if (llm.token.job.epoch == state.epoch) {
                     std::cout << "input=" << id << " decision=" << to_string(llm.decision)
-                              << " condition_chunks=" << decoded.conditions.size() << " text=" << decoded.text << '\n';
-                    if (wire) wire->emit("decision", {{"id", id}, {"epoch", llm.token.job.epoch},
-                        {"decision", to_string(llm.decision)}, {"text", decoded.text}});
+                              << " condition_chunks=" << decoded.conditions.size();
+                    if (reply) std::cout << " text=" << decoded.text;
+                    std::cout << '\n';
+                    if (kv) {
+                        std::cout << "kv input=" << id << " used=" << kv->used << " capacity=" << kv->capacity
+                                  << " system_preserved=" << kv->system_preserved << " dropped_turns=" << kv->dropped_turns
+                                  << " dropped_units=" << kv->dropped_units << '\n';
+                    }
+                    if (wire) {
+                        nlohmann::json body = {{"id", id}, {"epoch", llm.token.job.epoch},
+                            {"decision", to_string(llm.decision)}, {"text", decoded.text}};
+                        if (kv) body["kv"] = {{"kv_used", kv->used}, {"kv_capacity", kv->capacity},
+                            {"kv_system_preserved", kv->system_preserved}, {"dropped_turns", kv->dropped_turns},
+                            {"dropped_units", kv->dropped_units}};
+                        wire->emit("decision", std::move(body));
+                    }
                 }
             }
-            const auto chunk = [&] { return runtime.snapshot().state.chunk[id - 1]; };
+            const auto chunk = [&] { return runtime.snapshot().state.chunk_for(id).value(); };
             if (chunk() == ChunkState::Hidden) {
                 apply(events::StartTts{});
                 finish_job(Stage::TTS);
@@ -488,7 +624,7 @@ void run(const Options& options, const EngineConfig& engine, SessionWire* wire) 
                     apply(events::UserInterrupt{});
                     interrupted = true;
                 }
-                const auto lookahead_id = options.overlap_encode && !sealed && id < config.num_inputs ? id + 1 : 0;
+                const auto lookahead_id = options.overlap_encode && !sealed && id < unit_limit ? id + 1 : 0;
                 if (lookahead_id) request_input(lookahead_id, true);
                 finish_job(Stage::T2W, lookahead_id);
                 const auto& pcm = std::get<Pcm>(backend.payload());
@@ -519,7 +655,7 @@ void run(const Options& options, const EngineConfig& engine, SessionWire* wire) 
                 apply(events::CommitRender{});
             }
             backend.clear();
-            if (sealed) break;
+            if (!pause_at_boundary() || sealed) break;
         }
         if (device) {
             if (options.mic_units) device->stop_capture();
@@ -542,7 +678,7 @@ void run(const Options& options, const EngineConfig& engine, SessionWire* wire) 
             try {
                 apply(events::ReportFault{});
                 apply(events::Quarantine{});
-                trace.flush();
+                if (trace) trace->flush();
                 if (wire) wire->emit("error", {{"reason", error.what()}, {"life", "Quarantined"}});
             } catch (const std::exception& report_error) {
                 std::cerr << "quarantine recording failed: " << report_error.what() << '\n';
@@ -551,13 +687,16 @@ void run(const Options& options, const EngineConfig& engine, SessionWire* wire) 
         }
         throw;
     }
-    trace.close();
+    if (trace) trace->close();
     if (options.interrupt != Interrupt::None && !interrupted) {
         throw std::runtime_error("interrupt scenario never reached a speaking input; inspect decisions or provide more chunks");
     }
-    if (wire) wire->emit("closed", {{"frames", reply.frames()}, {"admitted", runtime.snapshot().state.admitted}});
+    if (wire) {
+        const auto state = runtime.snapshot().state;
+        wire->emit("closed", {{"frames", accepted_frames}, {"admitted", state.admitted}, {"committed", state.committed}});
+    }
     std::cout << "terminal=Closed accepted_blocks=" << accepted << " dropped_blocks=" << dropped
-              << " stale_t2w=" << stale_t2w << " samples=" << reply.frames() << '\n';
+              << " stale_t2w=" << stale_t2w << " samples=" << accepted_frames << '\n';
     if (device) {
         std::cout << "coreaudio_frames=" << device->device_frames() << " captured_frames=" << device->captured_frames()
                   << " admitted_mic_units=" << captured_units << " mic_peak=" << mic_peak << '\n';
@@ -575,12 +714,18 @@ int main(int argc, char** argv) {
     try {
         if (argc >= 3 && std::string_view(argv[1]) == "--session") wire = std::make_unique<SessionWire>(argv[2]);
         auto options = parse(argc, argv, wire ? 3 : 1);
-        const auto engine = engine_config(options);
-        for (auto& input : options.inputs) input = input_file(input);
-        if (!fs::create_directory(options.output)) {
-            throw std::runtime_error("output directory already exists: " + options.output.string());
+        const auto bundle = bundle_config(options);
+        for (auto& input : options.inputs) {
+            input.wav = input_file(input.wav);
+            if (!input.image.empty()) input.image = input_file(input.image);
         }
-        run(options, engine, wire.get());
+        if (!options.debug_record_dir.empty() && !fs::create_directory(options.debug_record_dir)) {
+            throw std::runtime_error("debug recording directory already exists: " + options.debug_record_dir.string());
+        }
+#ifdef OMNI_SESSION_FIXTURE
+        configure_fixture(options.debug_record_dir);
+#endif
+        run(options, bundle, wire.get());
         return 0;
     } catch (const std::exception& error) {
         if (wire) wire->emit("error", {{"reason", error.what()}});

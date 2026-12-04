@@ -18,9 +18,9 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def run_logged(command, log, timeout, expected_exit=0):
+def run_logged(command, log, timeout, expected_exit=0, *, cwd=None):
     with log.open("w", encoding="utf-8") as output:
-        result = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, timeout=timeout)
+        result = subprocess.run(command, cwd=cwd, stdout=output, stderr=subprocess.STDOUT, timeout=timeout)
     require(result.returncode == expected_exit, f"exit {result.returncode}, expected {expected_exit}: see {log}")
 
 
@@ -78,6 +78,7 @@ def main():
     parser.add_argument("--upstream", type=Path, required=True, help="locked checkout containing the audio fixtures")
     parser.add_argument("--model", type=Path, required=True, help="MiniCPM-o 4.5 LLM GGUF in its full model directory")
     parser.add_argument("--output", type=Path, required=True, help="new evidence directory")
+    parser.add_argument("--bundle-probe", type=Path, help="also verify real in-process session reuse with this binary")
     parser.add_argument("--play", action="store_true", help="also play the streaming run through the macOS output device")
     args = parser.parse_args()
     out = args.output.resolve()
@@ -98,7 +99,7 @@ def main():
     for mode in ("normal", "t2w", "render"):
         run = out / mode
         interrupt = [] if mode == "normal" else ["--interrupt", mode]
-        run_logged([*command, "--output", run, *interrupt], out / f"{mode}.log", timeout=180)
+        run_logged([*command, "--debug-record-dir", run, *interrupt], out / f"{mode}.log", timeout=180)
         accepted, stale, frames = inspect(run, mode)
         if mode == "normal":
             normal = accepted
@@ -110,10 +111,66 @@ def main():
         replay(run)
         print(f"PASS {mode}: rendered={accepted} suppressed={stale} WAV frames={frames}; trace accepted", flush=True)
 
+    run = out / "memory-only"
+    run.mkdir()
+    log = out / "memory-only.log"
+    run_logged(command, log, timeout=180, cwd=run)
+    text = log.read_text(encoding="utf-8", errors="replace")
+    require(not list(run.iterdir()), f"memory-only: files created in {run}")
+    require(re.search(rf"^terminal=Closed accepted_blocks={len(normal)} .* samples={normal_frames}$", text, re.M),
+            "memory-only: accepted output differs from the recorded run")
+    require(not re.search(r"^input=.* text=", text, re.M), "memory-only: decision text leaked into diagnostics")
+    print(f"PASS memory-only: accepted {normal_frames} frames without files or decision text", flush=True)
+
+    # The untreated run spoke and committed PCM at this exact input. Force
+    # Listen only there, and check the real decoder's control trace (not a mute).
+    force_id = normal[0]
+    forced = base.copy()
+    for i, input_ in enumerate(inputs, 1):
+        forced.extend(["--input", input_])
+        if i == force_id:
+            forced.append("--force-listen")
+    run = out / "force-listen"
+    run_logged([*forced, "--debug-record-dir", run], out / "force-listen.log", timeout=180)
+    records = snapshots(run)
+    decision, = (row["event"] for row in records
+                 if row["event"]["kind"] == "CompleteLlm" and row["event"]["id"] == force_id)
+    terminal = records[-1]["state"]
+    require(decision["detail"] == "Listen" and all(block["id"] != force_id for block in terminal["published"])
+            and terminal["admitted"] == terminal["committed"] == len(inputs) and terminal["life"] == "Closed",
+            "force-listen: the selected unit did not settle as Listen without PCM")
+    replay(run)
+    print(f"PASS force-listen: unit {force_id} changed from Speak to Listen; trace accepted", flush=True)
+
+    # Low watermarks trigger actual KV moves in a short fixture. The same
+    # history without a spoken turn must fall back to dropping whole units.
+    for mode in ("turn", "unit"):
+        run = out / f"kv-{mode}"
+        run.mkdir()
+        slide = [*base, "--kv-high-water", "120", "--kv-low-water", "100"]
+        for input_ in inputs:
+            slide.extend(["--input", input_])
+            if mode == "unit":
+                slide.append("--force-listen")
+        log = out / f"kv-{mode}.log"
+        run_logged(slide, log, timeout=180, cwd=run)
+        text = log.read_text(encoding="utf-8", errors="replace")
+        rows = [tuple(map(int, row)) for row in re.findall(
+            r"^kv input=(\d+) used=(\d+) capacity=(\d+) system_preserved=(\d+) dropped_turns=(\d+) dropped_units=(\d+)$",
+            text, re.M)]
+        require([row[0] for row in rows] == list(range(1, len(inputs) + 1)) and not list(run.iterdir()),
+                f"kv-{mode}: incomplete run or unexpected files")
+        require(all(prefix == rows[0][3] and 0 < prefix <= used <= 120 < capacity
+                    for _, used, capacity, prefix, _, _ in rows), f"kv-{mode}: capacity or system prefix changed")
+        require(rows[-1][-1] > 0 and bool(rows[-1][-2]) == (mode == "turn")
+                and any(a[1] > b[1] and b[1] <= 100 for a, b in zip(rows, rows[1:])),
+                f"kv-{mode}: expected visible KV drop to low watermark by {mode}")
+        print(f"PASS kv-{mode}: turns={rows[-1][-2]} units={rows[-1][-1]} with system prefix intact", flush=True)
+
     broken = out / "broken.wav"
     broken.write_bytes(b"not a WAV file\n")
     run = out / "fault"
-    run_logged([*base, "--input", broken, "--output", run], out / "fault.log", timeout=180, expected_exit=1)
+    run_logged([*base, "--input", broken, "--debug-record-dir", run], out / "fault.log", timeout=180, expected_exit=1)
     records = snapshots(run)
     terminal = records[-1]["state"]
     require([row["event"]["kind"] for row in records[-3:]] == ["StartEncode", "ReportFault", "Quarantine"]
@@ -125,7 +182,7 @@ def main():
     run = out / "stream"
     log = out / "stream.log"
     playback = ["--play"] if args.play else []
-    run_logged([*command, "--output", run, "--stream", *playback], log, timeout=180)
+    run_logged([*command, "--debug-record-dir", run, "--stream", *playback], log, timeout=180)
     accepted, _, frames = inspect(run, "normal")
     text = log.read_text(encoding="utf-8", errors="replace")
     windows = re.findall(r"^input=(\d+) windows=(\d+) final=([01]) frames=(\d+)$", text, re.MULTILINE)
@@ -140,12 +197,28 @@ def main():
     print(f"PASS stream: rendered={accepted} WAV frames={frames}; ordered tail and trace accepted", flush=True)
 
     interrupted = out / "stream-interrupt"
-    run_logged([*command, "--output", interrupted, "--stream", "--interrupt", "t2w"],
+    run_logged([*command, "--debug-record-dir", interrupted, "--stream", "--interrupt", "t2w"],
                out / "stream-interrupt.log", timeout=180)
     resumed, stale, _ = inspect(interrupted, "t2w")
     require(stale == accepted[0] and resumed == accepted[1:], "stream: new-epoch speech failed to restart after interrupt")
     replay(interrupted)
     print(f"PASS stream-interrupt: suppressed={stale} and rendered={resumed} after re-priming; trace accepted", flush=True)
+
+    if args.bundle_probe:
+        units = []
+        for i, path in enumerate(inputs):
+            with wave.open(str(path), "rb") as audio:
+                require((audio.getnchannels(), audio.getsampwidth(), audio.getframerate(), audio.getnframes())
+                        == (1, 2, 16000, 16000), f"not a one-second PCM16LE unit: {path}")
+                unit = out / f"bundle-{i}.pcm"
+                unit.write_bytes(audio.readframes(16000))
+                units.append(unit)
+        log = out / "bundle.log"
+        run_logged([args.bundle_probe.resolve(), args.model.resolve(), assets / "default_ref_audio/default_ref_audio.wav",
+                    *units], log, timeout=180)
+        for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("PASS "):
+                print(line, flush=True)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 #include "omni/runtime.hpp"
+#include "omni/trace.hpp"
 
 #include <cstdint>
 #include <exception>
@@ -493,10 +494,11 @@ void suspend_waits_for_jobs_and_render_then_resumes_input() {
     step(runtime, ev::CompleteClose{});
 }
 
-void close_aborts_queued_and_inflight_inputs_without_commit() {
+void close_aborts_queued_and_inflight_inputs_without_commit(bool rolling) {
     Config config;
     config.num_inputs = 3;
     config.input_capacity = 3;
+    config.rolling = rolling;
     Runtime runtime(config);
     step(runtime, ev::InitSystem{});
     step(runtime, ev::AdmitInput{});
@@ -546,10 +548,11 @@ void fault_escalates_close_and_waits_for_completion() {
     CHECK(runtime.snapshot().state.jobs.empty());
 }
 
-void quarantine_retains_unknown_job_and_lease() {
+void quarantine_retains_unknown_job_and_lease(bool rolling) {
     Config config;
     config.allow_faults = true;
     config.suspend_budget = 1;
+    config.rolling = rolling;
     Runtime runtime(config);
     step(runtime, ev::InitSystem{});
     step(runtime, ev::AdmitInput{});
@@ -573,6 +576,107 @@ void quarantine_retains_unknown_job_and_lease() {
     const auto before = runtime.snapshot();
     CHECK(runtime.apply(ev::TerminalStutter{}).status == ApplyStatus::Stuttered);
     CHECK(runtime.snapshot() == before);
+}
+
+void rolling_reclaims_sparse_listens_but_drains_old_render_and_encode() {
+    const Config config{.num_inputs = 0, .input_capacity = 1, .rolling = true};
+    Runtime runtime(config);
+    step(runtime, ev::InitSystem{});
+    const auto first = ready(runtime);
+    publish_and_reclaim(runtime, first);
+    step(runtime, ev::BeginRender{}); // PCM owns its row without a matching slot.
+
+    constexpr Id last_listen = 701;
+    for (Id id = 2; id <= last_listen; ++id) {
+        step(runtime, ev::AdmitInput{});
+        complete(runtime, start(runtime, Stage::Encode));
+        const auto llm = start(runtime, Stage::LLM);
+        CHECK(llm.job.id == id);
+        CHECK(llm.job.lease == id);
+        complete(runtime, llm, Decision::Listen);
+        CHECK(runtime.snapshot().state.chunk_for(id) == ChunkState::None); // Retiring slot still holds it.
+        step(runtime, ev::ReclaimSlot{1});
+        const auto s = runtime.snapshot().state;
+        CHECK(s.committed == id);
+        CHECK((s.rolling->ids == std::vector<Id>{1}));
+        CHECK(!s.chunk_for(id));
+    }
+    reject(runtime, ev::CompleteT2w{first.t2w}, ApplyStatus::Invalid);
+    reject(runtime, ev::PublishAudio{last_listen});
+    auto corrupt = runtime.snapshot();
+    corrupt.state.render_pending = last_listen;
+    CHECK(!validate_snapshot(corrupt, config).ok);
+
+    step(runtime, ev::AdmitInput{});
+    const auto pending = start(runtime, Stage::Encode);
+    step(runtime, ev::BeginSuspend{});
+    reject(runtime, ev::CompleteSuspend{});
+    reject(runtime, ev::AdmitInput{});
+    complete(runtime, pending);
+    reject(runtime, ev::CompleteSuspend{});
+    const auto dropped = only_effect<effects::AudioDropped>(step(runtime, ev::CommitRender{})).audio;
+    CHECK(dropped.id == 1 && dropped.produced_epoch == 1 && dropped.accepted_epoch == 2);
+    CHECK(!runtime.snapshot().state.chunk_for(1));
+    step(runtime, ev::CompleteSuspend{});
+    step(runtime, ev::Resume{});
+    const auto resumed = start(runtime, Stage::LLM);
+    CHECK(resumed.job.id == pending.job.id && resumed.job.epoch == 2);
+    complete(runtime, resumed, Decision::Listen);
+    step(runtime, ev::ReclaimSlot{1});
+    CHECK(runtime.snapshot().state.rolling->ids.empty());
+    step(runtime, ev::FinishScenario{});
+    step(runtime, ev::CompleteClose{});
+}
+
+void rolling_tracks_only_render_watermark_and_output_only_tail() {
+    const Config config{.num_inputs = 0, .rolling = true};
+    Runtime runtime(config);
+    step(runtime, ev::InitSystem{});
+    for (Id id = 1; id <= 128; ++id) {
+        publish_and_reclaim(runtime, ready(runtime));
+        step(runtime, ev::BeginRender{});
+        const auto rendered = only_effect<effects::AudioAccepted>(step(runtime, ev::CommitRender{})).audio;
+        CHECK(rendered.id == id);
+        const auto s = runtime.snapshot().state;
+        CHECK(s.rolling->last_rendered == id);
+        CHECK(s.rolling->ids.empty());
+        CHECK(s.published.empty() && s.rendered.empty());
+    }
+
+    step(runtime, ev::SealSpeech{});
+    complete(runtime, start(runtime, Stage::TTS));
+    complete(runtime, start(runtime, Stage::T2W));
+    step(runtime, ev::PublishAudio{129});
+    step(runtime, ev::ReclaimSlot{1});
+    step(runtime, ev::BeginRender{});
+    CHECK(only_effect<effects::AudioAccepted>(step(runtime, ev::CommitRender{})).audio.id == 129);
+    const auto s = runtime.snapshot().state;
+    CHECK(s.admitted == 128 && s.committed == 128);
+    CHECK((s.rolling->ids == std::vector<Id>{129}));
+    CHECK(s.input[0] == InputState::Absent);
+    reject(runtime, ev::AdmitInput{});
+    step(runtime, ev::FinishScenario{});
+    step(runtime, ev::CompleteClose{});
+}
+
+void rolling_has_no_reference_disturbance_budgets_or_tlc_serialization() {
+    const Config config{.num_inputs = 0, .interrupt_budget = 0, .suspend_budget = 0, .rolling = true};
+    Runtime runtime(config);
+    step(runtime, ev::InitSystem{});
+    for (Id i = 0; i < 75; ++i) {
+        step(runtime, ev::UserInterrupt{});
+        step(runtime, ev::BeginSuspend{});
+        step(runtime, ev::CompleteSuspend{});
+        step(runtime, ev::Resume{});
+    }
+    const auto active = runtime.snapshot();
+    CHECK(active.state.interrupts == 75 && active.state.suspends == 75 && active.state.epoch == 151);
+    CHECK(active.state.rolling->ids.empty());
+    std::ostringstream out;
+    expect_throws<std::invalid_argument>([&] { write_snapshot(out, active); });
+    expect_throws<std::invalid_argument>([&] { write_model_config(out, config); });
+    CHECK(out.str().empty());
+    close_empty(runtime);
 }
 
 void invalid_config_is_rejected_before_allocation() {
@@ -736,9 +840,14 @@ int main() {
         {"invalid duplicate and foreign completions", wrong_duplicate_and_foreign_completions_are_transactional},
         {"slot reuse rejects an old lease", slot_reuse_cannot_accept_old_lease_completion},
         {"suspend drains and resumes accepted input", suspend_waits_for_jobs_and_render_then_resumes_input},
-        {"close settles queued and in-flight input", close_aborts_queued_and_inflight_inputs_without_commit},
+        {"close settles queued and in-flight input", [] { close_aborts_queued_and_inflight_inputs_without_commit(false); }},
+        {"rolling close settles queued and in-flight input", [] { close_aborts_queued_and_inflight_inputs_without_commit(true); }},
         {"fault escalation waits for completion", fault_escalates_close_and_waits_for_completion},
-        {"quarantine retains unknown device work", quarantine_retains_unknown_job_and_lease},
+        {"quarantine retains unknown device work", [] { quarantine_retains_unknown_job_and_lease(false); }},
+        {"rolling quarantine retains unknown device work", [] { quarantine_retains_unknown_job_and_lease(true); }},
+        {"rolling ledger retains old render across sparse gaps and suspend", rolling_reclaims_sparse_listens_but_drains_old_render_and_encode},
+        {"rolling render watermark and EOF without full history", rolling_tracks_only_render_watermark_and_output_only_tail},
+        {"rolling disturbances are not finite TLC budgets", rolling_has_no_reference_disturbance_budgets_or_tlc_serialization},
         {"invalid config checked before allocation", invalid_config_is_rejected_before_allocation},
         {"nonowner operations reject transactionally", nonowner_operations_reject_without_reading_mutable_state},
         {"validator rejects malformed shapes and early free", snapshot_validator_handles_malformed_shapes_and_early_free},

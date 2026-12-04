@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -107,13 +108,16 @@ template<class... Functions> struct Overloaded : Functions... { using Functions:
 template<class... Functions> Overloaded(Functions...) -> Overloaded<Functions...>;
 
 constexpr Id kMaxModelInteger = static_cast<Id>(std::numeric_limits<std::int32_t>::max());
+constexpr Id kMaxRollingInput = std::numeric_limits<Id>::max() - 1; // leave an EOF identity
+constexpr Epoch kMaxDisturbedEpoch = std::numeric_limits<Epoch>::max() - 2; // close then fault
 
 std::string_view config_problem(const Config& c) noexcept {
-    if (c.num_inputs == 0 || c.num_inputs > kMaxModelInteger) return "num_inputs must be in 1..INT32_MAX";
     if (c.num_slots == 0 || c.num_slots > kMaxModelInteger) return "num_slots must be in 1..INT32_MAX";
     if (c.input_capacity == 0 || c.input_capacity > kMaxModelInteger) return "input_capacity must be in 1..INT32_MAX";
     if (c.audio_capacity == 0 || c.audio_capacity > kMaxModelInteger) return "audio_capacity must be in 1..INT32_MAX";
     if (c.max_jobs == 0 || c.max_jobs > kMaxModelInteger) return "max_jobs must be in 1..INT32_MAX";
+    if (c.rolling) return {};
+    if (c.num_inputs == 0 || c.num_inputs > kMaxModelInteger) return "num_inputs must be in 1..INT32_MAX";
     if (c.interrupt_budget > kMaxModelInteger || c.suspend_budget > kMaxModelInteger)
         return "scenario disturbance budgets must fit a TLC model integer";
     if (c.interrupt_budget + c.suspend_budget > kMaxModelInteger - 3)
@@ -132,6 +136,36 @@ RuntimeId new_runtime_id() {
 }
 
 std::size_t index(Id id) noexcept { return static_cast<std::size_t>(id - 1); }
+
+Id media_id(const State& s, std::size_t row) noexcept {
+    return s.rolling ? s.rolling->ids[row] : static_cast<Id>(row) + 1;
+}
+
+std::optional<std::size_t> find_media(const State& s, Id id) noexcept {
+    if (!s.rolling) {
+        if (id != 0 && id <= s.input.size()) return index(id);
+    } else {
+        const auto& ids = s.rolling->ids;
+        const auto it = std::lower_bound(ids.begin(), ids.end(), id);
+        if (it != ids.end() && *it == id) return static_cast<std::size_t>(it - ids.begin());
+    }
+    return std::nullopt;
+}
+
+// The shared guards/state invariants establish membership before reduction.
+std::size_t media_index(const State& s, Id id) { return find_media(s, id).value(); }
+
+bool live_render(const State& s, std::size_t row) noexcept {
+    return s.life == Life::Active && s.chunk_epoch[row] == s.epoch && s.chunk[row] == ChunkState::RenderPending;
+}
+
+void append_media(State& s, Id id) {
+    if (!s.rolling) return; // finite scenario rows are preallocated
+    s.rolling->ids.push_back(id);
+    s.input.push_back(InputState::Absent);
+    s.chunk.push_back(ChunkState::None);
+    s.chunk_epoch.push_back(0);
+}
 
 bool live_chunk(ChunkState value) noexcept {
     return value == ChunkState::Hidden || value == ChunkState::TTS || value == ChunkState::Tokens
@@ -178,12 +212,12 @@ bool referenced(const State& s, Id slot) noexcept {
 
 Id first_queued(const State& s) noexcept {
     const auto it = std::find(s.input.begin(), s.input.end(), InputState::Queued);
-    return it == s.input.end() ? 0 : static_cast<Id>(it - s.input.begin()) + 1;
+    return it == s.input.end() ? 0 : media_id(s, static_cast<std::size_t>(it - s.input.begin()));
 }
 
 Id first_chunk(const State& s, ChunkState chunk) noexcept {
     for (std::size_t i = 0; i < s.chunk.size(); ++i)
-        if (s.chunk[i] == chunk && s.chunk_epoch[i] == s.epoch) return static_cast<Id>(i) + 1;
+        if (s.chunk[i] == chunk && s.chunk_epoch[i] == s.epoch) return media_id(s, i);
     return 0;
 }
 
@@ -203,12 +237,12 @@ bool quiescent(const State& s) noexcept {
                        [](SlotState slot) { return slot == SlotState::Free; });
 }
 
-bool ready_stage(const State& s, const Config& c, Id stage) noexcept {
+bool ready_stage(const State& s, const Config& c, Id stage) {
     if (s.life != Life::Active || s.jobs.size() >= c.max_jobs) return false;
     switch (stage) {
         case 1: return first_queued(s) != 0 && !has_stage(s, Stage::Encode);
         case 2: return s.committed < s.admitted
-            && s.input[static_cast<std::size_t>(s.committed)] == InputState::Encoded
+            && s.input[media_index(s, s.committed + 1)] == InputState::Encoded
             && !has_stage(s, Stage::LLM) && first_free(s) != 0;
         case 3: return first_chunk(s, ChunkState::Hidden) != 0 && !has_stage(s, Stage::TTS);
         case 4: return first_chunk(s, ChunkState::Tokens) != 0 && !has_stage(s, Stage::T2W);
@@ -216,7 +250,7 @@ bool ready_stage(const State& s, const Config& c, Id stage) noexcept {
     }
 }
 
-Id selected_stage(const State& s, const Config& c) noexcept {
+Id selected_stage(const State& s, const Config& c) {
     for (Id distance = 0; distance < 4; ++distance) {
         const Id stage = ((s.dispatch_cursor - 1 + distance) % 4) + 1;
         if (ready_stage(s, c, stage)) return stage;
@@ -225,10 +259,37 @@ Id selected_stage(const State& s, const Config& c) noexcept {
 }
 
 bool all_settled_normally(const State& s, const Config& c) noexcept {
+    if (s.rolling) {
+        return s.admitted == s.committed && std::none_of(s.chunk.begin(), s.chunk.end(), live_chunk);
+    }
     if (s.admitted < c.num_inputs && (s.chunk[s.admitted] == ChunkState::None || live_chunk(s.chunk[s.admitted]))) return false;
     for (std::size_t i = 0; i < s.admitted; ++i)
         if (s.input[i] != InputState::Done || live_chunk(s.chunk[i])) return false;
     return true;
+}
+
+void trim_media(State& s) {
+    if (!s.rolling) return;
+    auto& ids = s.rolling->ids;
+    std::size_t keep = 0;
+    for (std::size_t row = 0; row < ids.size(); ++row) {
+        const Id id = ids[row];
+        // The EOF identity is greater than admitted/committed and deliberately
+        // remains even after its audio settles: it permanently seals admission.
+        if (id > s.committed || live_chunk(s.chunk[row]) || id == s.render_pending ||
+            std::find(s.audio_q.begin(), s.audio_q.end(), id) != s.audio_q.end() || owner_slot(s, id) != 0 ||
+            std::any_of(s.jobs.begin(), s.jobs.end(), [id](const Job& job) { return job.id == id; })) {
+            ids[keep] = id;
+            s.input[keep] = s.input[row];
+            s.chunk[keep] = s.chunk[row];
+            s.chunk_epoch[keep] = s.chunk_epoch[row];
+            ++keep;
+        }
+    }
+    ids.resize(keep);
+    s.input.resize(keep);
+    s.chunk.resize(keep);
+    s.chunk_epoch.resize(keep);
 }
 
 struct Guard {
@@ -253,14 +314,17 @@ Guard check_event(const State& s, const Config& c, RuntimeId runtime_id, const E
         },
         [&](events::AdmitInput) -> Guard {
             if (s.life != Life::Active) return blocked("input admission requires Active");
-            if (s.admitted >= c.num_inputs) return blocked("reference scenario input budget exhausted");
-            if (s.chunk[s.admitted] != ChunkState::None) return blocked("input sealed for final speech tail");
+            if (s.admitted >= (s.rolling ? kMaxRollingInput : c.num_inputs))
+                return blocked(s.rolling ? "input identity space exhausted" : "reference scenario input budget exhausted");
+            if (s.chunk_for(s.admitted + 1).value_or(ChunkState::None) != ChunkState::None)
+                return blocked("input sealed for final speech tail");
             return outstanding_count(s) < c.input_capacity ? Guard{} : blocked("input capacity reached");
         },
         [&](events::SealSpeech) -> Guard {
             if (s.life != Life::Active || s.phase != Phase::Speaking || !quiescent(s) ||
-                s.admitted == 0 || s.admitted != s.committed || s.admitted >= c.num_inputs ||
-                s.chunk[s.admitted] != ChunkState::None) return blocked("tail requires a settled speaking turn and a spare output identity");
+                s.admitted == 0 || s.admitted != s.committed || (!s.rolling && s.admitted >= c.num_inputs) ||
+                s.chunk_for(s.admitted + 1).value_or(ChunkState::None) != ChunkState::None)
+                return blocked("tail requires a settled speaking turn and a spare output identity");
             return {};
         },
         [&](events::StartEncode) -> Guard {
@@ -284,13 +348,15 @@ Guard check_event(const State& s, const Config& c, RuntimeId runtime_id, const E
         [&](const events::CompleteTts& e) { return check_completion(s, runtime_id, e.token, Stage::TTS); },
         [&](const events::CompleteT2w& e) { return check_completion(s, runtime_id, e.token, Stage::T2W); },
         [&](events::PublishAudio e) -> Guard {
-            if (e.id == 0 || e.id > c.num_inputs) return invalid("audio input ID is outside the scenario domain");
+            if (e.id == 0 || e.id > (s.rolling ? s.admitted + 1 : c.num_inputs))
+                return invalid("audio input ID is outside the ledger domain");
             if (s.life != Life::Active) return blocked("audio publication requires Active");
             if (s.audio_q.size() >= c.audio_capacity) return blocked("audio queue capacity reached");
-            if (s.chunk[index(e.id)] != ChunkState::Ready || s.chunk_epoch[index(e.id)] != s.epoch)
+            const auto row = find_media(s, e.id);
+            if (!row || s.chunk[*row] != ChunkState::Ready || s.chunk_epoch[*row] != s.epoch)
                 return blocked("audio chunk is not ready in the active epoch");
-            for (Id earlier = 1; earlier < e.id; ++earlier)
-                if (s.chunk_epoch[index(earlier)] == s.epoch && owns_slot(s.chunk[index(earlier)]))
+            for (std::size_t earlier = 0; earlier < *row; ++earlier)
+                if (s.chunk_epoch[earlier] == s.epoch && owns_slot(s.chunk[earlier]))
                     return blocked("an earlier chunk must publish first");
             return {};
         },
@@ -306,14 +372,19 @@ Guard check_event(const State& s, const Config& c, RuntimeId runtime_id, const E
         },
         [&](events::CommitRender) -> Guard {
             if (s.life == Life::Quarantined) return blocked("render is disabled after quarantine");
+            if (s.rolling && s.render_pending != 0 && s.render_pending <= s.rolling->last_rendered &&
+                live_render(s, media_index(s, s.render_pending)))
+                return {ApplyStatus::InvariantViolation, "OrderedExactlyOnceRender: audio does not follow the watermark"};
             return s.render_pending != 0 ? Guard{} : blocked("no render is pending");
         },
         [&](events::UserInterrupt) -> Guard {
             if (s.life != Life::Active) return blocked("interrupt requires Active");
+            if (s.rolling) return s.epoch < kMaxDisturbedEpoch ? Guard{} : blocked("epoch identity space exhausted");
             return s.interrupts < c.interrupt_budget ? Guard{} : blocked("reference scenario interrupt budget exhausted");
         },
         [&](events::BeginSuspend) -> Guard {
             if (s.life != Life::Active) return blocked("suspend requires Active");
+            if (s.rolling) return s.epoch < kMaxDisturbedEpoch ? Guard{} : blocked("epoch identity space exhausted");
             return s.suspends < c.suspend_budget ? Guard{} : blocked("reference scenario suspend budget exhausted");
         },
         [&](events::CompleteSuspend) -> Guard {
@@ -398,14 +469,18 @@ void reduce(Snapshot& next, RuntimeId runtime_id, const Event& event, std::vecto
             s.life = Life::Active; s.epoch = 1; record(ActionKind::InitSystem);
         },
         [&](events::AdmitInput) {
-            ++s.admitted; s.input[index(s.admitted)] = InputState::Queued;
+            ++s.admitted;
+            append_media(s, s.admitted);
+            s.input[media_index(s, s.admitted)] = InputState::Queued;
             record(ActionKind::AdmitInput, s.admitted);
         },
         [&](events::SealSpeech) {
             // Output-only identity: never advance the media/KV ledger for EOF.
             const Id id = s.admitted + 1, slot = first_free(s);
-            s.chunk[index(id)] = ChunkState::Hidden;
-            s.chunk_epoch[index(id)] = s.epoch;
+            append_media(s, id);
+            const auto row = media_index(s, id);
+            s.chunk[row] = ChunkState::Hidden;
+            s.chunk_epoch[row] = s.epoch;
             s.slot_owner[index(slot)] = id;
             ++s.slot_lease[index(slot)];
             s.slot_state[index(slot)] = SlotState::Hidden;
@@ -414,14 +489,14 @@ void reduce(Snapshot& next, RuntimeId runtime_id, const Event& event, std::vecto
         },
         [&](events::StartEncode) {
             const Id id = first_queued(s);
-            s.input[index(id)] = InputState::Encoding;
+            s.input[media_index(s, id)] = InputState::Encoding;
             submit(Stage::Encode, id, 0, 0, 2, ActionKind::StartEncode);
         },
         [&](events::StartLlm) {
             const Id id = s.committed + 1;
             const Id slot = first_free(s);
             const Lease lease = s.slot_lease[index(slot)] + 1;
-            s.input[index(id)] = InputState::LLM;
+            s.input[media_index(s, id)] = InputState::LLM;
             s.slot_owner[index(slot)] = id;
             s.slot_lease[index(slot)] = lease;
             s.slot_state[index(slot)] = SlotState::LLM;
@@ -430,20 +505,20 @@ void reduce(Snapshot& next, RuntimeId runtime_id, const Event& event, std::vecto
         [&](events::StartTts) {
             const Id id = first_chunk(s, ChunkState::Hidden);
             const Id slot = owner_slot(s, id);
-            s.chunk[index(id)] = ChunkState::TTS;
+            s.chunk[media_index(s, id)] = ChunkState::TTS;
             s.slot_state[index(slot)] = SlotState::TTS;
             submit(Stage::TTS, id, slot, s.slot_lease[index(slot)], 4, ActionKind::StartTts);
         },
         [&](events::StartT2w) {
             const Id id = first_chunk(s, ChunkState::Tokens);
             const Id slot = owner_slot(s, id);
-            s.chunk[index(id)] = ChunkState::T2W;
+            s.chunk[media_index(s, id)] = ChunkState::T2W;
             s.slot_state[index(slot)] = SlotState::T2W;
             submit(Stage::T2W, id, slot, s.slot_lease[index(slot)], 1, ActionKind::StartT2w);
         },
         [&](const events::CompleteEncode& e) {
             retire(e.token);
-            s.input[index(e.token.job.id)] = s.life == Life::Closing ? InputState::Aborted : InputState::Encoded;
+            s.input[media_index(s, e.token.job.id)] = s.life == Life::Closing ? InputState::Aborted : InputState::Encoded;
             record(ActionKind::CompleteEncode, e.token.job.id);
         },
         [&](const events::CompleteLlm& e) {
@@ -451,11 +526,12 @@ void reduce(Snapshot& next, RuntimeId runtime_id, const Event& event, std::vecto
             const bool live = s.life == Life::Active && job.epoch == s.epoch;
             const bool emit = live && e.decision != Decision::Listen;
             const bool closing = s.life == Life::Closing;
+            const auto row = media_index(s, job.id);
             retire(e.token);
-            s.input[index(job.id)] = closing ? InputState::Aborted : InputState::Done;
+            s.input[row] = closing ? InputState::Aborted : InputState::Done;
             if (!closing) s.committed = job.id;
-            s.chunk[index(job.id)] = emit ? ChunkState::Hidden : ChunkState::None;
-            s.chunk_epoch[index(job.id)] = emit ? job.epoch : 0;
+            s.chunk[row] = emit ? ChunkState::Hidden : ChunkState::None;
+            s.chunk_epoch[row] = emit ? job.epoch : 0;
             s.slot_state[index(job.slot)] = emit ? SlotState::Hidden : SlotState::Retiring;
             if (live) s.phase = e.decision == Decision::Speak ? Phase::Speaking : Phase::Listening;
             record(ActionKind::CompleteLlm, job.id, e.decision == Decision::Speak ? Detail::Speak :
@@ -465,7 +541,7 @@ void reduce(Snapshot& next, RuntimeId runtime_id, const Event& event, std::vecto
             const Job& job = e.token.job;
             const bool live = s.life == Life::Active && job.epoch == s.epoch;
             retire(e.token);
-            s.chunk[index(job.id)] = live ? ChunkState::Tokens : ChunkState::Cancelled;
+            s.chunk[media_index(s, job.id)] = live ? ChunkState::Tokens : ChunkState::Cancelled;
             s.slot_state[index(job.slot)] = live ? SlotState::Tokens : SlotState::Retiring;
             record(ActionKind::CompleteTts, job.id);
         },
@@ -473,18 +549,20 @@ void reduce(Snapshot& next, RuntimeId runtime_id, const Event& event, std::vecto
             const Job& job = e.token.job;
             const bool live = s.life == Life::Active && job.epoch == s.epoch;
             const bool ready = live && e.has_pcm;
+            const auto row = media_index(s, job.id);
             retire(e.token);
-            s.chunk[index(job.id)] = !live ? ChunkState::Cancelled : ready ? ChunkState::Ready : ChunkState::Buffered;
-            if (live && !ready) s.chunk_epoch[index(job.id)] = 0;
+            s.chunk[row] = !live ? ChunkState::Cancelled : ready ? ChunkState::Ready : ChunkState::Buffered;
+            if (live && !ready) s.chunk_epoch[row] = 0;
             s.slot_state[index(job.slot)] = ready ? SlotState::Ready : SlotState::Retiring;
             record(ActionKind::CompleteT2w, job.id, e.has_pcm ? Detail::None : Detail::Buffered);
         },
         [&](events::PublishAudio e) {
             const Id slot = owner_slot(s, e.id);
-            s.chunk[index(e.id)] = ChunkState::Queued;
+            const auto row = media_index(s, e.id);
+            s.chunk[row] = ChunkState::Queued;
             s.audio_q.push_back(e.id);
             s.slot_state[index(slot)] = SlotState::Retiring;
-            s.published.push_back({e.id, s.chunk_epoch[index(e.id)], s.epoch});
+            if (!s.rolling) s.published.push_back({e.id, s.chunk_epoch[row], s.epoch});
             record(ActionKind::PublishAudio, e.id);
         },
         [&](events::ReclaimSlot e) {
@@ -494,20 +572,22 @@ void reduce(Snapshot& next, RuntimeId runtime_id, const Event& event, std::vecto
         },
         [&](events::BeginRender) {
             const Id id = s.audio_q.front();
+            const auto row = media_index(s, id);
             s.audio_q.erase(s.audio_q.begin());
             s.render_pending = id;
-            if (s.chunk[index(id)] != ChunkState::Cancelled) s.chunk[index(id)] = ChunkState::RenderPending;
+            if (s.chunk[row] != ChunkState::Cancelled) s.chunk[row] = ChunkState::RenderPending;
             record(ActionKind::BeginRender, id);
         },
         [&](events::CommitRender) {
             const Id id = s.render_pending;
-            const bool live = s.life == Life::Active && s.chunk_epoch[index(id)] == s.epoch
-                && s.chunk[index(id)] == ChunkState::RenderPending;
-            const Publication audio{id, s.chunk_epoch[index(id)], s.epoch};
+            const auto row = media_index(s, id);
+            const bool live = live_render(s, row);
+            const Publication audio{id, s.chunk_epoch[row], s.epoch};
             s.render_pending = 0;
-            s.chunk[index(id)] = live ? ChunkState::Rendered : ChunkState::Cancelled;
+            s.chunk[row] = live ? ChunkState::Rendered : ChunkState::Cancelled;
             if (live) {
-                s.rendered.push_back(audio);
+                if (s.rolling) s.rolling->last_rendered = id;
+                else s.rendered.push_back(audio);
                 effects_out.emplace_back(effects::AudioAccepted{audio});
             } else {
                 effects_out.emplace_back(effects::AudioDropped{audio});
@@ -545,6 +625,12 @@ template<class Enum> bool known(Enum value) noexcept { return to_string(value) !
 
 } // namespace
 
+std::optional<ChunkState> State::chunk_for(Id id) const noexcept {
+    const auto row = find_media(*this, id);
+    if (!row || *row >= chunk.size()) return std::nullopt;
+    return chunk[*row];
+}
+
 ValidationResult validate_snapshot(const Snapshot& snapshot, const Config& config) {
     ValidationResult result;
     const auto fail = [&](std::string_view invariant, std::string_view detail) {
@@ -555,39 +641,68 @@ ValidationResult validate_snapshot(const Snapshot& snapshot, const Config& confi
         fail("Config", problem); return result;
     }
     const State& s = snapshot.state;
-    const Epoch bound = 3 + config.interrupt_budget + config.suspend_budget;
-    if (s.input.size() != config.num_inputs || s.chunk.size() != config.num_inputs
-        || s.chunk_epoch.size() != config.num_inputs || s.slot_state.size() != config.num_slots
+    if (s.rolling.has_value() != config.rolling || s.input.size() != s.chunk.size() ||
+        s.input.size() != s.chunk_epoch.size() ||
+        s.input.size() != (s.rolling ? s.rolling->ids.size() : config.num_inputs) ||
+        s.slot_state.size() != config.num_slots
         || s.slot_owner.size() != config.num_slots || s.slot_lease.size() != config.num_slots) {
-        fail("TypeOK", "indexed vector domains do not match the scenario"); return result;
+        fail("TypeOK", "indexed vector domains do not match the ledger mode and capacities"); return result;
     }
+    const Epoch bound = s.rolling ? std::numeric_limits<Epoch>::max() : 3 + config.interrupt_budget + config.suspend_budget;
+    const Id input_limit = s.rolling ? kMaxRollingInput : config.num_inputs;
     if (!known(s.life) || !known(s.phase) || !known(s.stop_reason)
         || !known(snapshot.event.kind) || !known(snapshot.event.detail)) fail("TypeOK", "invalid enumeration value");
-    if (s.epoch > bound || s.interrupts > config.interrupt_budget || s.suspends > config.suspend_budget
-        || s.admitted > config.num_inputs || s.committed > s.admitted || s.render_pending > config.num_inputs
+    if (s.epoch > bound || (!s.rolling && (s.interrupts > config.interrupt_budget || s.suspends > config.suspend_budget))
+        || s.admitted > input_limit || s.committed > s.admitted
         || s.dispatch_cursor < 1 || s.dispatch_cursor > 4) fail("TypeOK", "scalar field is outside its model domain");
+    if (!result.ok) return result;
+    const Id media_limit = s.rolling ? s.admitted + 1 : config.num_inputs;
+    const auto has_media = [&](Id id) {
+        return id != 0 && id <= media_limit && find_media(s, id).has_value();
+    };
+    if (s.rolling) {
+        const auto& ids = s.rolling->ids;
+        if (std::adjacent_find(ids.begin(), ids.end(), std::greater_equal<Id>{}) != ids.end() ||
+            (!ids.empty() && (ids.front() == 0 || ids.back() > media_limit))) {
+            fail("TypeOK", "rolling media IDs must be strictly increasing in the admitted/EOF domain");
+            return result;
+        }
+        const auto unfinished = std::upper_bound(ids.begin(), ids.end(), s.committed);
+        const auto count = static_cast<Id>(std::upper_bound(unfinished, ids.end(), s.admitted) - unfinished);
+        if (count != s.admitted - s.committed || count > config.input_capacity)
+            fail("InputLedgerSafe", "rolling ledger is missing an uncommitted input or exceeds capacity");
+        if (!ids.empty() && ids.back() > s.admitted && s.chunk.back() == ChunkState::None)
+            fail("InputLedgerSafe", "the extra rolling row must be a sealed EOF identity");
+        if (ids.size() > config.input_capacity + config.num_slots + config.audio_capacity + config.max_jobs + 2 ||
+            !s.published.empty() || !s.rendered.empty())
+            fail("InputLedgerSafe", "rolling media history exceeds the live reference budget");
+        if (s.rolling->last_rendered > media_limit)
+            fail("OrderedExactlyOnceRender", "render watermark is outside the ledger domain");
+    }
+    if (s.render_pending != 0 && !has_media(s.render_pending)) fail("TypeOK", "unknown pending render identity");
     for (std::size_t i = 0; i < s.input.size(); ++i)
         if (!known(s.input[i]) || !known(s.chunk[i]) || s.chunk_epoch[i] > bound)
             fail("TypeOK", "invalid input/chunk entry");
     for (std::size_t p = 0; p < s.slot_state.size(); ++p)
-        if (!known(s.slot_state[p]) || s.slot_owner[p] > config.num_inputs || s.slot_lease[p] > config.num_inputs)
+        if (!known(s.slot_state[p]) || (s.slot_owner[p] != 0 && !has_media(s.slot_owner[p])) ||
+            (!s.rolling && s.slot_lease[p] > config.num_inputs))
             fail("TypeOK", "invalid slot entry");
     for (const Job& job : s.jobs)
-        if (!known(job.stage) || job.id == 0 || job.id > config.num_inputs || job.epoch > bound
-            || job.slot > config.num_slots || job.lease > config.num_inputs || !known(job.gate))
+        if (!known(job.stage) || !has_media(job.id) || job.epoch > bound
+            || job.slot > config.num_slots || (!s.rolling && job.lease > config.num_inputs) || !known(job.gate))
             fail("TypeOK", "invalid job record");
     for (Id id : s.audio_q)
-        if (id == 0 || id > config.num_inputs) fail("TypeOK", "audio queue ID outside input domain");
+        if (!has_media(id)) fail("TypeOK", "audio queue ID outside input domain");
     const auto check_publications = [&](const std::vector<Publication>& records) {
         for (const Publication& item : records)
-            if (item.id == 0 || item.id > config.num_inputs || item.produced_epoch > bound || item.accepted_epoch > bound)
+            if (!has_media(item.id) || item.produced_epoch > bound || item.accepted_epoch > bound)
                 fail("TypeOK", "invalid publication record");
     };
     check_publications(s.published); check_publications(s.rendered);
     if (!result.ok) return result; // All following indexed accesses now have validated domains.
 
     for (std::size_t i = 0; i < s.input.size(); ++i) {
-        const Id id = static_cast<Id>(i) + 1;
+        const Id id = media_id(s, i);
         if ((id <= s.admitted) != (s.input[i] != InputState::Absent)
             || (id <= s.committed) != (s.input[i] == InputState::Done))
             fail("InputLedgerSafe", "admission/commit prefix disagrees with input states");
@@ -622,41 +737,49 @@ ValidationResult validate_snapshot(const Snapshot& snapshot, const Config& confi
                 fail("LeaseSafety", "one input owns multiple intermediate slots");
     }
     for (std::size_t i = 0; i < s.chunk.size(); ++i) {
+        const Id id = media_id(s, i);
         if (s.chunk[i] == ChunkState::Buffered && (s.chunk_epoch[i] != 0 ||
-            std::any_of(s.published.begin(), s.published.end(), [i](const Publication& p) { return p.id == i + 1; })))
+            std::any_of(s.published.begin(), s.published.end(), [id](const Publication& p) { return p.id == id; })))
             fail("BufferedIsNotPublishable", "a no-PCM completion retained a publication identity");
+        if (s.rolling && s.chunk[i] == ChunkState::Rendered && id > s.rolling->last_rendered)
+            fail("OrderedExactlyOnceRender", "rendered record is beyond the watermark");
         if (!owns_slot(s.chunk[i])) continue;
-        const Id slot = owner_slot(s, static_cast<Id>(i) + 1);
+        const Id slot = owner_slot(s, id);
         if (slot == 0 || s.slot_state[index(slot)] != corresponding_slot(s.chunk[i]))
             fail("StageOwnershipSafe", "intermediate chunk does not own its matching slot state");
     }
     if (s.audio_q.size() > config.audio_capacity) fail("AudioQueueSafe", "audio queue capacity exceeded");
     Id previous = 0;
     for (Id id : s.audio_q) {
-        if (s.chunk[index(id)] != ChunkState::Queued && s.chunk[index(id)] != ChunkState::Cancelled)
+        const auto row = media_index(s, id);
+        if (s.chunk[row] != ChunkState::Queued && s.chunk[row] != ChunkState::Cancelled)
             fail("AudioQueueSafe", "queued audio has an incompatible chunk state");
+        if (s.rolling && s.chunk[row] == ChunkState::Queued && s.chunk_epoch[row] != s.epoch)
+            fail("NoStalePublication", "live queued audio has a stale epoch");
         if (id <= previous) fail("AudioQueueSafe", "queued audio IDs are not strictly ordered");
         if (s.render_pending != 0 && id <= s.render_pending)
             fail("AudioQueueSafe", "queued audio precedes the pending render");
         previous = id;
     }
-    if (s.render_pending != 0 && s.chunk[index(s.render_pending)] != ChunkState::RenderPending
-        && s.chunk[index(s.render_pending)] != ChunkState::Cancelled)
-        fail("AudioQueueSafe", "pending render has an incompatible chunk state");
+    if (s.render_pending != 0) {
+        const auto row = media_index(s, s.render_pending);
+        if (s.chunk[row] != ChunkState::RenderPending && s.chunk[row] != ChunkState::Cancelled)
+            fail("AudioQueueSafe", "pending render has an incompatible chunk state");
+    }
     for (const Publication& item : s.published)
         if (item.produced_epoch != item.accepted_epoch) fail("NoStalePublication", "stale epoch was published");
     previous = 0;
     for (const Publication& item : s.rendered) {
         if (item.produced_epoch != item.accepted_epoch) fail("NoStaleRender", "stale epoch was rendered");
-        if (item.id <= previous || s.chunk[index(item.id)] != ChunkState::Rendered)
+        if (item.id <= previous || s.chunk[media_index(s, item.id)] != ChunkState::Rendered)
             fail("OrderedExactlyOnceRender", "render history is duplicated, out of order, or inconsistent");
         previous = item.id;
     }
     if ((s.life == Life::Suspended || s.life == Life::Closed || s.life == Life::Failed) && !quiescent(s))
         fail("SuspendedAndStoppedSafe", "stopped lifecycle is not quiescent");
     if (terminal(s.life)) {
-        for (Id id = 1; id <= s.admitted; ++id)
-            if (s.input[index(id)] != InputState::Done && s.input[index(id)] != InputState::Aborted)
+        for (std::size_t i = 0; i < s.input.size() && media_id(s, i) <= s.admitted; ++i)
+            if (s.input[i] != InputState::Done && s.input[i] != InputState::Aborted)
                 fail("TerminalInputsSettled", "an admitted input did not settle before terminal state");
     }
     return result;
@@ -666,11 +789,14 @@ Runtime::Runtime(Config config)
     : config_(config), runtime_id_(0), owner_thread_(std::this_thread::get_id()) {
     if (const auto problem = config_problem(config); !problem.empty())
         throw std::invalid_argument(std::string(problem));
-    const auto inputs = static_cast<std::size_t>(config.num_inputs);
     const auto slots = static_cast<std::size_t>(config.num_slots);
-    current_.state.input.assign(inputs, InputState::Absent);
-    current_.state.chunk.assign(inputs, ChunkState::None);
-    current_.state.chunk_epoch.assign(inputs, 0);
+    if (config.rolling) current_.state.rolling.emplace();
+    else {
+        const auto inputs = static_cast<std::size_t>(config.num_inputs);
+        current_.state.input.assign(inputs, InputState::Absent);
+        current_.state.chunk.assign(inputs, ChunkState::None);
+        current_.state.chunk_epoch.assign(inputs, 0);
+    }
     current_.state.slot_state.assign(slots, SlotState::Free);
     current_.state.slot_owner.assign(slots, 0);
     current_.state.slot_lease.assign(slots, 0);
@@ -697,6 +823,7 @@ ApplyResult Runtime::apply(const Event& event) {
     Snapshot candidate = current_;
     ApplyResult result{ApplyStatus::Applied, {}, {}};
     reduce(candidate, runtime_id_, event, result.effects);
+    trim_media(candidate.state);
     const ValidationResult validation = validate_snapshot(candidate, config_);
     if (!validation.ok)
         return {ApplyStatus::InvariantViolation, validation.violations.front(), {}};
@@ -729,7 +856,9 @@ std::vector<Event> Runtime::enabled_events() const {
                 break;
         }
     }
-    for (Id id = 1; id <= config_.num_inputs; ++id) candidates.emplace_back(events::PublishAudio{id});
+    for (std::size_t i = 0; i < s.chunk.size(); ++i) {
+        if (s.chunk[i] == ChunkState::Ready) candidates.emplace_back(events::PublishAudio{media_id(s, i)});
+    }
     for (Id slot = 1; slot <= config_.num_slots; ++slot) candidates.emplace_back(events::ReclaimSlot{slot});
     for (Event event : std::vector<Event>{
              events::BeginRender{}, events::CommitRender{}, events::UserInterrupt{},

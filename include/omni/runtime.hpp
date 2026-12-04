@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -14,11 +15,10 @@ using Epoch = std::uint64_t;
 using Lease = std::uint64_t;
 using RuntimeId = std::uint64_t;
 
-// Finite reference-scenario parameters, exactly corresponding to the eight
-// constants of OmniDuplexRuntime.tla. num_inputs is the entire scenario budget,
-// not a production session limit. All positive capacities are required; budgets
-// may be zero. Values and 3 + interrupt_budget + suspend_budget must fit a signed
-// 32-bit TLC model integer. Allocation can still throw std::bad_alloc.
+// Default: finite reference scenario, exactly the eight constants of
+// OmniDuplexRuntime.tla. Values and 3 + interrupt_budget + suspend_budget must
+// fit a signed 32-bit TLC integer. In rolling mode only the capacities and
+// allow_faults apply; there are no scenario input or disturbance budgets.
 struct Config {
     Id num_inputs = 2;
     Id num_slots = 1;
@@ -28,6 +28,7 @@ struct Config {
     Id interrupt_budget = 1;
     Id suspend_budget = 0;
     bool allow_faults = false;
+    bool rolling = false;
     bool operator==(const Config&) const = default;
 };
 
@@ -94,11 +95,17 @@ struct TraceEvent {
     bool operator==(const TraceEvent&) const = default;
 };
 
-// Exact fields of the TLA record s, with snake_case spelling. Indexed vectors
-// are zero-based storage for one-based IDs: input[id - 1], slot_state[slot - 1].
-// There is NO dummy element at index 0. jobs represents a set (no duplicates);
-// audio_q, published and rendered are ordered sequences.
+// In finite mode this is the TLA record s, with snake_case spelling and
+// input[id - 1], chunk[id - 1], etc. In rolling mode the three parallel media
+// vectors instead follow rolling.ids (sorted absolute IDs). Slot vectors always
+// use slot - 1. Full publication and render histories exist only in finite mode.
 struct State {
+    struct RollingLedger {
+        std::vector<Id> ids;
+        Id last_rendered = 0; // output order watermark, not a contiguous prefix
+        bool operator==(const RollingLedger&) const = default;
+    };
+
     Life life = Life::Uninit;
     Phase phase = Phase::Listening;
     Epoch epoch = 0;
@@ -119,6 +126,10 @@ struct State {
     std::vector<Publication> rendered;
     Id dispatch_cursor = 1;
     StopReason stop_reason = StopReason::None;
+    std::optional<RollingLedger> rolling;
+
+    // A pruned record (or ID outside the ledger) has no chunk state.
+    [[nodiscard]] std::optional<ChunkState> chunk_for(Id id) const noexcept;
     bool operator==(const State&) const = default;
 };
 
@@ -191,8 +202,8 @@ struct ValidationResult {
     std::vector<std::string> violations;
 };
 
-// Checks all safety invariants of the reference model against a value snapshot.
-// It does not prove reachability, fairness, or trace compatibility.
+// Checks model invariants in the chosen ledger mode. It does not prove
+// reachability, fairness, or trace compatibility.
 ValidationResult validate_snapshot(const Snapshot&, const Config&);
 
 class Runtime {
@@ -214,7 +225,8 @@ public:
     [[nodiscard]] std::vector<Event> enabled_events() const;
     [[nodiscard]] ValidationResult validate() const;
 
-    // Every Applied result is exactly one TLA action and updates event once.
+    // Every Applied result commits one action (plus any rolling ledger cleanup)
+    // and updates event once. Finite mode preserves the exact TLA projection.
     // TerminalStutter returns Stuttered, leaving the entire Snapshot unchanged.
     // Blocked/Invalid/WrongThread/InvariantViolation never change the Snapshot.
     // Allocation failures may throw, also with the original state unchanged.

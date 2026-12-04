@@ -63,8 +63,8 @@ class Client:
         if ready:
             await self.event('ready'); await self.event('awaiting_input', id=1)
 
-    async def send(self, op, sid=None):
-        await self.write(dict(op=op, session=sid or self.id))
+    async def send(self, op, sid=None, **fields):
+        await self.write(dict(op=op, session=sid or self.id, **fields))
 
     async def next_to_idle(self, next_id):
         await self.send('next'); await self.event('awaiting_input', id=next_id)
@@ -146,6 +146,60 @@ async def gated_cases(c):
         await c.graceful(2, 1)  # preserve the admitted unit; finish cannot admit a third
         await asyncio.to_thread(replay, c.run)
 
+    await c.start('suspend-encode', operationTimeout=0.5)
+    gate = c.run / 'hold.Encode'; gate.touch()
+    await c.send('next'); await c.event('stage', stage='Encode', id=1)
+    await c.send('suspend'); await c.event('suspending', epoch=2)
+    draining = snapshots(c.run)[-1]['state']
+    require(draining['life'] == 'Draining' and len(draining['jobs']['$set']) == 1,
+            'suspend must wait for the real Encode completion')
+    gate.unlink()
+    await c.event('suspended', epoch=2)
+    paused = snapshots(c.run)[-1]['state']
+    require(paused['life'] == 'Suspended' and not paused['jobs']['$set'] and paused['committed'] == 0,
+            'Encode was not drained without discarding its embedding')
+    await asyncio.sleep(0.65)  # deliberate idle past the old operation deadline
+    await c.send('resume'); await c.event('resumed', epoch=2)
+    await c.event('stage', stage='LLM', id=1, epoch=2)
+    await c.event('awaiting_input', id=2)
+    await c.send('finish'); await c.graceful(1, 1); await asyncio.to_thread(replay, c.run)
+
+    await c.start('suspend-overlap', worker_args=['--overlap-encode'])
+    gate = c.run / 'hold.T2W'; gate.touch()
+    await c.send('next'); await c.event('stage', stage='T2W', id=1)
+    await c.event('awaiting_input', id=2, prefetch=True)
+    await c.send('next'); await c.event('stage', stage='Encode', id=2)
+    await c.send('suspend'); await c.event('suspending', epoch=2)
+    require(len(snapshots(c.run)[-1]['state']['jobs']['$set']) == 2, 'fixture did not suspend with two active stages')
+    gate.unlink()
+    await c.event('suspended', epoch=2)
+    paused = snapshots(c.run)[-1]['state']
+    require(paused['life'] == 'Suspended' and not paused['jobs']['$set'] and paused['admitted'] == 2
+            and paused['committed'] == 1 and not c.frames, 'did not drain both jobs and suppress old PCM')
+    await c.send('resume'); await c.event('resumed', epoch=2)
+    await c.event('stage', stage='LLM', id=2, epoch=2)
+    await c.event('awaiting_input', id=3)
+    await c.send('finish'); await c.graceful(2, 1); await asyncio.to_thread(replay, c.run)
+
+    await c.start('finish-suspended')
+    await c.send('suspend'); await c.event('suspended', epoch=2)
+    await c.send('finish'); await c.graceful(0, 0); await asyncio.to_thread(replay, c.run)
+
+    await c.start('force-listen-toggle')
+    await c.next_to_idle(2)
+    await c.send('force_listen_on'); await c.event('interrupted', epoch=2)
+    await c.event('force_listen', enabled=True, epoch=2)
+    await c.send('force_listen_on'); await c.event('force_listen', enabled=True, epoch=2)
+    await c.next_to_idle(3); await c.next_to_idle(4)
+    await c.send('force_listen_off'); await c.event('force_listen', enabled=False, epoch=2)
+    await c.next_to_idle(5)
+    await c.send('finish'); await c.graceful(4, 1)
+    decisions = [(e['id'], e['decision']) for e in c.events if e['event'] == 'decision']
+    require(decisions == [(1, 'Speak'), (2, 'Listen'), (3, 'Listen'), (4, 'Speak')], 'Listen lock did not persist or release')
+    require(not any(e['event'] == 'audio' and e['id'] in (2, 3) for e in c.events), 'forced Listen produced PCM')
+    require(sum(e['event'] == 'interrupted' for e in c.events) == 1, 'repeated enable cancelled the epoch again')
+    await asyncio.to_thread(replay, c.run)
+
     await c.start('overlap-worker-timeout', worker_args=['--overlap-encode'], operationTimeout=0.5)
     (c.run / 'hold.T2W').touch()
     await c.send('next'); await c.event('awaiting_input', id=2, prefetch=True)
@@ -175,6 +229,30 @@ async def real_cases(c):
     await c.next_to_idle(2); await c.next_to_idle(3)
     require(c.frames > 0, 'fixture did not produce speech before EOF')
     await c.send('finish'); await c.graceful(2, 1); await asyncio.to_thread(replay, c.run)
+    baseline, = (e for e in c.events if e['event'] == 'decision' and e['id'] == 2)
+
+    await c.start('real-suspend')
+    await c.next_to_idle(2)
+    await c.send('suspend'); await c.event('suspended', epoch=2)
+    await c.send('resume'); await c.event('resumed', epoch=2)
+    await c.event('awaiting_input', id=2)  # pre-suspend credit was revoked
+    await c.send('next'); resumed = await c.event('decision', id=2, epoch=2)
+    require((resumed['decision'], resumed['text']) == (baseline['decision'], baseline['text']),
+            'pausing between real inputs changed the model decision, text or KV history')
+    await c.event('awaiting_input', id=3)
+    await c.send('finish'); await c.graceful(2, 1); await asyncio.to_thread(replay, c.run)
+
+    await c.start('real-listen-probability')
+    await c.next_to_idle(2)
+    await c.send('update_runtime_params', listen_prob_scale=-1)
+    await c.event('rejected', reason='listen_prob_scale must be a number in [0, 8]')
+    await c.send('update_runtime_params', listen_prob_scale=8)
+    await c.event('runtime_params', listen_prob_scale=8, epoch=1)
+    await c.send('next'); await c.event('decision', id=2, epoch=1, decision='Listen')
+    require(baseline['decision'] == 'Speak', 'real A/B fixture did not exercise listen bias')
+    await c.event('awaiting_input', id=3)
+    await c.send('finish'); await c.graceful(2, 0); await asyncio.to_thread(replay, c.run)
+
     await c.start('real-interrupt')
     await c.next_to_idle(2); await c.next_to_idle(3)
     await c.send('next'); await c.event('stage', stage='T2W', id=3)

@@ -16,13 +16,10 @@ set(LLAMA_BUILD_EXAMPLES OFF)
 set(LLAMA_OPENSSL OFF)
 add_subdirectory("${OMNI_LLAMA_CPP_OMNI_SOURCE}" "${CMAKE_CURRENT_BINARY_DIR}/llama-cpp-omni" EXCLUDE_FROM_ALL)
 
-# Compile the pinned private synchronous entry points in their original TU.
-# This keeps the upstream checkout untouched and retains its target flags and links.
+# Build a source overlay exporting only the pinned synchronous kernel seams.
+# The duplex engine itself is a separate target; the upstream checkout is untouched.
 set(bridge_dir "${PROJECT_SOURCE_DIR}/integrations/llama-cpp-omni")
-set(bridge_tu "${CMAKE_CURRENT_BINARY_DIR}/omni_staged_engine.cpp")
 include("${CMAKE_CURRENT_LIST_DIR}/staged-omni-source.cmake")
-file(CONFIGURE OUTPUT "${bridge_tu}" CONTENT
-    "#include \"@staged_omni_source@\"\n#include \"@bridge_dir@/engine.inc\"\n" @ONLY)
 get_target_property(upstream_sources omni SOURCES)
 list(FIND upstream_sources omni.cpp original_tu)
 if(original_tu EQUAL -1)
@@ -43,19 +40,29 @@ omni_replace_required(t2w "${voc_compute}" [=[omni::flow::profile::ScopeTimer _t
         if (active) active->store(false, std::memory_order_relaxed);]=])
 set(staged_t2w "${CMAKE_CURRENT_BINARY_DIR}/token2wav_private_overlay.cpp")
 file(GENERATE OUTPUT "${staged_t2w}" CONTENT "#include \"${bridge_dir}/vocoder_start.hpp\"\n${t2w}")
-# The generated source no longer lives alongside upstream's private headers.
-target_include_directories(omni PRIVATE "${OMNI_LLAMA_CPP_OMNI_SOURCE}/tools/omni/token2wav")
+# The generated sources no longer live alongside upstream's private headers.
+target_include_directories(omni PRIVATE "${bridge_dir}" "${OMNI_LLAMA_CPP_OMNI_SOURCE}/tools/omni/token2wav")
 list(REMOVE_ITEM upstream_sources "${t2w_relative}")
-set_property(TARGET omni PROPERTY SOURCES ${upstream_sources} "${bridge_tu}" "${staged_t2w}")
+set_property(TARGET omni PROPERTY SOURCES ${upstream_sources} "${staged_omni_source}" "${staged_t2w}")
+
+add_library(omni_duplex "${bridge_dir}/engine.cpp")
+target_link_libraries(omni_duplex PRIVATE omni)
+target_compile_features(omni_duplex PRIVATE cxx_std_20)
 
 add_executable(omni_audio_run "${bridge_dir}/run.cpp" "${bridge_dir}/audio_device.cpp")
 target_include_directories(omni_audio_run PRIVATE "${OMNI_LLAMA_CPP_OMNI_SOURCE}/vendor")
-target_link_libraries(omni_audio_run PRIVATE omni::runtime omni)
+target_link_libraries(omni_audio_run PRIVATE omni::runtime omni_duplex)
 if(BUILD_TESTING)
     # Same worker and protocol, no loaded models or physical audio device.
     add_executable(omni_session_fixture EXCLUDE_FROM_ALL "${bridge_dir}/run.cpp" "${PROJECT_SOURCE_DIR}/tests/session_engine.cpp")
+    target_compile_definitions(omni_session_fixture PRIVATE OMNI_SESSION_FIXTURE)
     target_include_directories(omni_session_fixture PRIVATE "${bridge_dir}" "${OMNI_LLAMA_CPP_OMNI_SOURCE}/vendor")
     target_link_libraries(omni_session_fixture PRIVATE omni::runtime)
+
+    add_executable(omni_bundle_probe EXCLUDE_FROM_ALL "${PROJECT_SOURCE_DIR}/tests/model_bundle.cpp")
+    target_include_directories(omni_bundle_probe PRIVATE "${bridge_dir}")
+    target_link_libraries(omni_bundle_probe PRIVATE omni_duplex)
+    target_compile_features(omni_bundle_probe PRIVATE cxx_std_20)
 endif()
 if(APPLE)
     find_library(OMNI_AUDIO_TOOLBOX AudioToolbox REQUIRED)

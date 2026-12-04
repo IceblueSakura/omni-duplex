@@ -36,6 +36,7 @@ flowchart LR
 
 | 文档 | 内容说明 |
 |---|---|
+| [需求与会话契约](docs/requirements-and-duplex-session.md) | Omni Duplex × MiniCPM Apps 冻结需求基线、脱离旧架构验收线、`ModelBundle`/`DuplexSession` 契约与 M1–M3 验收门 |
 | [架构总览](docs/architecture.md) | 为什么需要显式控制内核、四个典型并发竞态问题、七大核心标识分工与单线程原子提交模型 |
 | [三方协议对齐](docs/protocol-alignment.md) | C++20 内核、三份 TLA+ 规约与 `llama.cpp-omni`（`7bee433`）在流式边界、打断、资源回收和 KV 重放上的逐项对齐 |
 | [后端接入契约](docs/backend-contract.md) | `BackendPort` 实现要求、任务身份校验、提交/完成语义、故障上报顺序、数据所有权与隔离态边界 |
@@ -100,23 +101,26 @@ python3 formal/scripts/check_models.py \
 ```bash
 UPSTREAM="$PWD/../llama.cpp-omni"
 MODEL="$PWD/../models/MiniCPM-o-4_5-gguf/MiniCPM-o-4_5-Q4_K_M.gguf"
-cmake -S . -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release \
+cmake -S . -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
   -DOMNI_LLAMA_CPP_OMNI_SOURCE="$UPSTREAM" -DENABLE_COREML=OFF
-cmake --build build/native --target omni_audio_run --parallel
+cmake --build build/native --target omni_audio_run omni_bundle_probe --parallel
 
 # 覆盖打断、损坏输入和跨输入流式合成；全部回放到 TLC。
+# 另验证默认不写文件、同一权重包连续创建内存 PCM 会话。
 python3 scripts/verify_native_audio.py --upstream "$UPSTREAM" --model "$MODEL" \
-  --output build/native/audio-smoke
+  --bundle-probe build/native/omni_bundle_probe --output build/native/audio-smoke
 
 # macOS 实时会话：打印 audio_ready=CoreAudio 后，对麦克风说话。
 build/native/omni_audio_run --model "$MODEL" \
   --reference "$UPSTREAM/tools/omni/assets/default_ref_audio/default_ref_audio.wav" \
-  --mic 15 --output build/native/audio-live
+  --mic 15
 ```
 
-`--mic N` 采集最多 `N` 个一秒单元（1–60），默认前三个单元让模型进入监听；测试短句可加 `--startup-listen 0`。建议用耳机，当前没有回声消除，也不会自动把人声检测当成打断。对启动时打印的 PID 执行 `kill -USR1 <pid>` 可打断尚未送入设备的语音；`Ctrl-C` 停止采集并结束当前已接纳的输入。若系统提示，请授予运行终端麦克风访问权限。
+`--mic N` 采集最多 `N` 个一秒单元，默认前三个单元让模型进入监听；测试短句可加 `--startup-listen 0`。建议用耳机，当前没有回声消除，也不会自动把人声检测当成打断。对启动时打印的 PID 执行 `kill -USR1 <pid>` 可打断尚未送入设备的语音；`Ctrl-C` 停止采集并结束当前已接纳的输入。若系统提示，请授予运行终端麦克风访问权限。
 
-文件模式可重复传 `--input`；`--stream` 开启跨输入语音续接，`--play` 把接受的 PCM 同时送往 macOS 默认输出。每次运行留存 `runtime.ndjson`、`runtime.cfg` 和接受的 `reply.wav`（无接受音频时不创建 WAV）；麦克风原始 PCM 不落盘。后台推理一次只处理一个阶段，采集和输出各自连续运行，所有设备队列有界。
+文件模式可重复传 `--input`；要让模型看到某一秒的画面，在该 `--input` 后加 `--image frame.png`（单张全图，需要同一模型目录下的 `vision/` 权重；不是摄像头采集）。`--stream` 开启跨输入语音续接，`--play` 把接受的 PCM 送往 macOS 默认输出。默认不写录制文件，也不在诊断日志中打印决策正文。显式传入 `--debug-record-dir NEW_DIR` 才记录 `runtime.ndjson`、`runtime.cfg` 和已接受的 `reply.wav`（无接受音频时不创建 WAV）；麦克风原始 PCM 不落盘。后台默认一次只处理一个阶段，采集和输出各自连续运行，所有设备队列有界。
+
+给指定文件单元加 `--force-listen`（紧随其 `--input FILE`），可在模型端强制该单元进入 Listen，不采样生成。该标记不主动打断已经打开的语音轮次。默认不录制的 CLI 使用[滚动账本](docs/architecture.md#31-有限与滚动账本)和 turn 级 KV 窗口；两项水位可用 `--kv-high-water N --kv-low-water N` 同时指定。录制模式保留有限控制轨迹；要同时观测新 KV 窗口，请显式传入水位参数。
 
 ---
 
@@ -176,6 +180,7 @@ target_link_libraries(your_target PRIVATE omni::runtime)
 ## 当前状态与后续路线
 
 - **已就绪**：单会话控制状态机、`ManualBackend` 测试替身、C++ → TLA+ 严格重放、macOS 与 Linux 控制内核基线，以及 MiniCPM-o 4.5 文件模式和 macOS 麦克风/播放闭环。
-- **下一步推进**：
-  1. 增加声学回声消除与自动插话检测，按实际设备验证低延迟输入和打断，再接视频编码。
-  2. 扩展长会话输入账本和并行调度；按 [KvInterleave.tla](formal/specs/KvInterleave.tla) 落地未听输出的 KV 裁剪与重放。
+- **下一步推进**（完整规范与验收门见 [需求与会话契约](docs/requirements-and-duplex-session.md)）：
+  1. **M1（macOS 全双工纯语音主线）**：脱离 `omni.cpp` 单 TU 与旧队列，落地纯内存 `ModelBundle` + `DuplexSession` C API（默认零落盘）、`Runtime` 滚动账本与 turn 级滑窗 KV、真实 `Suspend / Resume`、per-unit `force_listen` 及 `overlap_encode`，与独立沙盒化的 macOS App 音频宿主完成端到端闭环。
+  2. **M1.5 / M2（首音优化与多模态扩展）**：推进流式条件切片提前启动 TTS 压低首音；按“随话附一帧 → 1 fps 摄像头 / 屏幕共享”接入视觉与四档热降载；落地 [KvInterleave.tla](formal/specs/KvInterleave.tla) 未听输出 KV 回滚，并启动分拆后的 iOS 进程内真机验证。
+  3. **M3（单工图文扩展与多后端合流）**：在同权重底座扩展 `TurnBasedSession`，重开传统文字/单图问答，并合流可替换计算后端（Metal / Core AI / LES）。

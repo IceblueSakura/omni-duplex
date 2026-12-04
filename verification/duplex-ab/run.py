@@ -38,17 +38,20 @@ def cpu(who):
 def p95(xs):
     return sorted(xs)[math.ceil(.95 * len(xs))-1]
 
-def trial(label, a, side, cut, inputs, reference, *, staged_args=()):
+def trial(label, a, side, cut, inputs, reference, *, staged_args=(), images=None, rolling_ledger=False):
     d = a.output / label; d.mkdir()
     stock = side == 'A'; n = len(inputs)
     if stock:
-        cmd = [a.stock, a.model, reference, d/'run', *inputs]
+        cmd = [a.stock, a.model, reference, d/'run']
     else:
         cmd = [a.staged, '--session','ab',*staged_args,'--stream','--startup-listen','0','--model',a.model,
                '--reference',reference,'--output',d/'run']
-        for f in inputs: cmd += ['--input',f]
+        if rolling_ledger: cmd.append('--rolling-ledger')
+    for i, f in enumerate(inputs, 1):
+        cmd += [f] if stock else ['--input', f]
+        if images and i in images: cmd += ['--image', images[i]]
     started = time.monotonic(); ready = None; granted = 0; can_send = False
-    released=[]; decisions=[]; audio=[]; acks=[]; cuts=[]; samples=[]; closed=False
+    released=[]; decisions=[]; audio=[]; acks=[]; cuts=[]; samples=[]; closed=None
     prefix=None; delivered=0
     # In the pilot the stock model only spoke early. Use the common speaking
     # interval, not late silence or a backend-specific stage notification.
@@ -91,7 +94,7 @@ def trial(label, a, side, cut, inputs, reference, *, staged_args=()):
                     require(not decisions or e['id']>decisions[-1][1]['id'],'out-of-order decision'); decisions.append((received-ready,e))
                 elif k=='interrupted':acks.append(received-ready)
                 elif k=='audio': audio.append((received-ready,e)); delivered+=e['frames']
-                elif k=='closed':closed=True
+                elif k=='closed':closed=e
                 elif k in ('error','rejected'):raise RuntimeError(str(e))
                 if a.prefix and prefix is None and len(decisions)==6 and delivered>=116160:
                     require(granted==6 and delivered==116160,'not the calibrated six-input prefix')
@@ -109,10 +112,14 @@ def trial(label, a, side, cut, inputs, reference, *, staged_args=()):
     if stock: require(any(e['nonzero'] for _,e in audio),'silent upstream callback')
     else:
         require(check_audio(d/'run/reply.wav')==sum(e['frames'] for _,e in audio),'WAV mismatch')
-        # Stale-epoch LLM completions are not exposed as UI decisions. Check the ledger independently.
-        with (d/'run/runtime.ndjson').open() as f:
-            for line in f: pass
-        s=json.loads(line)['state']; require(s['committed']==s['admitted']==n and s['life']=='Closed','incomplete ledger')
+        if rolling_ledger:
+            require(closed['committed']==closed['admitted']==n,'incomplete rolling ledger')
+            require(not (d/'run/runtime.ndjson').exists() and not (d/'run/runtime.cfg').exists(),'rolling ledger wrote TLC files')
+        else:
+            # Stale-epoch LLM completions are not exposed as UI decisions. Check the ledger independently.
+            with (d/'run/runtime.ndjson').open() as f:
+                for line in f: pass
+            s=json.loads(line)['state']; require(s['committed']==s['admitted']==n and s['life']=='Closed','incomplete ledger')
     require(len(decisions)==n or (not stock and cut),'missing decisions')
     lag=[t-released[e['id']-1] for t,e in decisions]; speaks=sum(e['decision']=='Speak' for _,e in decisions)
     mem=[m for t,m in samples if t>=ready-started+5]; recovery=[next((t-c for t,e in audio if t>c),None) for c in acks]

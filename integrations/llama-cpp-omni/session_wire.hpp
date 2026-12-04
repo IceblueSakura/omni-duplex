@@ -57,7 +57,7 @@ public:
             const auto record = nlohmann::json::parse(pending_.begin(), pending_.begin() + end);
             pending_.erase(0, end + 1);
             if (record.at("session") != id_) { emit("rejected", {{"reason", "wrong session"}}); continue; }
-            command(record.at("op").get<std::string>());
+            command(record.at("op").get<std::string>(), record);
         }
     }
 
