@@ -84,10 +84,23 @@ InitSystem ==
 AdmitInput ==
     /\ s.life = "Active"
     /\ s.admitted < NumInputs
+    /\ s.chunk[s.admitted+1] = "None"
     /\ Cardinality(OutstandingInputs) < InputCapacity
     /\ LET f == s.admitted + 1
        IN /\ s' = [s EXCEPT !.admitted = f, !.input[f] = "Queued"]
           /\ evt' = Event("AdmitInput", f, "")
+
+\* Output-only EOF record. Does not invent another input or touch LLM KV.
+SealSpeech ==
+    /\ s.life = "Active" /\ s.phase = "Speaking" /\ Quiescent
+    /\ s.admitted > 0 /\ s.admitted = s.committed /\ s.admitted < NumInputs
+    /\ LET f == s.admitted+1
+           p == MinId(FreeSlots)
+       IN /\ s.chunk[f] = "None"
+          /\ s' = [s EXCEPT !.chunk[f] = "Hidden", !.chunkEpoch[f] = s.epoch,
+                      !.slotOwner[p] = f, !.slotState[p] = "Hidden", !.slotLease[p] = @+1,
+                      !.phase = "Listening"]
+          /\ evt' = Event("SealSpeech", f, "")
 
 \* Round-robin chooses among READY backend stages. WF(Dispatch) is a scheduler
 \* assumption; selection order is implemented here rather than assuming that
@@ -275,8 +288,9 @@ RequestClose ==
 \* Finite input and disturbance budgets are explicit SCENARIO bounds. Exhaustion
 \* reaches a normal terminal state; no artificial epoch guard disables cleanup.
 FinishScenario ==
-    /\ s.life = "Active" /\ s.admitted = NumInputs
-    /\ \A f \in Inputs : s.input[f] = "Done" /\ s.chunk[f] \notin LiveChunks
+    /\ s.life = "Active"
+    /\ IF s.admitted = NumInputs THEN TRUE ELSE s.chunk[s.admitted+1] \in {"Rendered", "Buffered", "Cancelled"}
+    /\ \A f \in 1..s.admitted : s.input[f] = "Done" /\ s.chunk[f] \notin LiveChunks
     /\ Quiescent
     /\ CloseBody("Close")
     /\ evt' = Event("FinishScenario", 0, "")
@@ -304,7 +318,7 @@ Quarantine ==
 
 TerminalStutter == /\ s.life \in TerminalLives /\ UNCHANGED vars
 
-Next == InitSystem \/ AdmitInput \/ Dispatch
+Next == InitSystem \/ AdmitInput \/ SealSpeech \/ Dispatch
         \/ CompleteEncode \/ CompleteLlm \/ CompleteTts \/ CompleteT2w
         \/ PublishAudio \/ ReclaimSlot \/ BeginRender \/ CommitRender
         \/ UserInterrupt \/ BeginSuspend \/ CompleteSuspend \/ Resume

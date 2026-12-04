@@ -39,7 +39,8 @@ flowchart LR
 | [架构总览](docs/architecture.md) | 为什么需要显式控制内核、四个典型并发竞态问题、七大核心标识分工与单线程原子提交模型 |
 | [三方协议对齐](docs/protocol-alignment.md) | C++20 内核、三份 TLA+ 规约与 `llama.cpp-omni`（`7bee433`）在流式边界、打断、资源回收和 KV 重放上的逐项对齐 |
 | [后端接入契约](docs/backend-contract.md) | `BackendPort` 实现要求、任务身份校验、提交/完成语义、故障上报顺序、数据所有权与隔离态边界 |
-| [代码与规约映射](docs/spec-mapping.md) | C++ 数据结构、24 个事件、5 类 `Effect`、快照序列化格式与 `OmniDuplexRuntime.tla` 的一一对应关系 |
+| [代码与规约映射](docs/spec-mapping.md) | C++ 事件、5 类 `Effect`、快照序列化格式与 `OmniDuplexRuntime.tla` 的映射 |
+| [macOS 宿主与会话接口](docs/session-protocol.md) | Swift 宿主控制独立推理进程、提前结束的尾音、限时强关、重启和无界面验收 |
 | [构建与验证记录](docs/verification.md) | macOS（Apple Clang + Metal 宿主机）与 Linux（GCC）上的全量测试、TLA+ 轨迹重放、模型检查及消费方验证结果 |
 | [形式化规约说明](formal/README.md) | 三份 TLA+ 规约（主运行时、KV 交错恢复、流式边界）、故障注入自检与独立运行方式 |
 

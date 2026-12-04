@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -43,17 +44,19 @@ struct Pcm { std::vector<float> samples; std::size_t windows = 0; bool final = f
 inline constexpr int sample_rate = 24000;
 inline constexpr int capture_rate = 16000;
 
-// One mutable upstream context; callers serialize these blocking entry points.
+// Encode exclusively uses APM and may overlap CPU vocoder work. Keep all
+// other entry points serialized and never run two encodes at once.
 class Engine {
 public:
     explicit Engine(const EngineConfig& config);
     ~Engine();
     void enter_epoch(std::uint64_t epoch);
+    bool open_turn(std::uint64_t epoch) const; // only query after worker retirement
     Encoded encode(const std::string& wav);
     Encoded encode(const std::vector<std::int16_t>& input);
     Decoded decode(Encoded& input, bool last_input);
     Tokens synthesize(Decoded& input);
-    Pcm waveform(const Tokens& input);
+    Pcm waveform(const Tokens& input, std::atomic_bool* vocoder_started);
 
 private:
     struct Impl;

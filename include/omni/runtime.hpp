@@ -45,7 +45,7 @@ enum class ActionKind {
     CompleteEncode, CompleteLlm, CompleteTts, CompleteT2w, PublishAudio,
     ReclaimSlot, BeginRender, CommitRender, UserInterrupt, BeginSuspend,
     CompleteSuspend, Resume, RequestClose, FinishScenario, ReportFault,
-    CompleteClose, Quarantine
+    CompleteClose, Quarantine, SealSpeech
 };
 
 std::string_view to_string(Life) noexcept;
@@ -131,6 +131,7 @@ struct Snapshot {
 namespace events {
 struct InitSystem {};
 struct AdmitInput {};
+struct SealSpeech {}; // Explicit EOF with an open turn, after all admitted media settles.
 struct StartEncode {};
 struct StartLlm {};
 struct StartTts {};
@@ -156,7 +157,7 @@ struct TerminalStutter {};
 } // namespace events
 
 using Event = std::variant<
-    events::InitSystem, events::AdmitInput,
+    events::InitSystem, events::AdmitInput, events::SealSpeech,
     events::StartEncode, events::StartLlm, events::StartTts, events::StartT2w,
     events::CompleteEncode, events::CompleteLlm, events::CompleteTts, events::CompleteT2w,
     events::PublishAudio, events::ReclaimSlot, events::BeginRender, events::CommitRender,

@@ -80,6 +80,7 @@ std::string_view to_string(ActionKind value) noexcept {
     using E = ActionKind;
     switch (value) {
         OMNI_ENUM_CASE(Init); OMNI_ENUM_CASE(InitSystem); OMNI_ENUM_CASE(AdmitInput);
+        OMNI_ENUM_CASE(SealSpeech);
         OMNI_ENUM_CASE(StartEncode); OMNI_ENUM_CASE(StartLlm); OMNI_ENUM_CASE(StartTts);
         OMNI_ENUM_CASE(StartT2w); OMNI_ENUM_CASE(CompleteEncode); OMNI_ENUM_CASE(CompleteLlm);
         OMNI_ENUM_CASE(CompleteTts); OMNI_ENUM_CASE(CompleteT2w); OMNI_ENUM_CASE(PublishAudio);
@@ -224,8 +225,8 @@ Id selected_stage(const State& s, const Config& c) noexcept {
 }
 
 bool all_settled_normally(const State& s, const Config& c) noexcept {
-    if (s.admitted != c.num_inputs) return false;
-    for (std::size_t i = 0; i < s.input.size(); ++i)
+    if (s.admitted < c.num_inputs && (s.chunk[s.admitted] == ChunkState::None || live_chunk(s.chunk[s.admitted]))) return false;
+    for (std::size_t i = 0; i < s.admitted; ++i)
         if (s.input[i] != InputState::Done || live_chunk(s.chunk[i])) return false;
     return true;
 }
@@ -253,7 +254,14 @@ Guard check_event(const State& s, const Config& c, RuntimeId runtime_id, const E
         [&](events::AdmitInput) -> Guard {
             if (s.life != Life::Active) return blocked("input admission requires Active");
             if (s.admitted >= c.num_inputs) return blocked("reference scenario input budget exhausted");
+            if (s.chunk[s.admitted] != ChunkState::None) return blocked("input sealed for final speech tail");
             return outstanding_count(s) < c.input_capacity ? Guard{} : blocked("input capacity reached");
+        },
+        [&](events::SealSpeech) -> Guard {
+            if (s.life != Life::Active || s.phase != Phase::Speaking || !quiescent(s) ||
+                s.admitted == 0 || s.admitted != s.committed || s.admitted >= c.num_inputs ||
+                s.chunk[s.admitted] != ChunkState::None) return blocked("tail requires a settled speaking turn and a spare output identity");
+            return {};
         },
         [&](events::StartEncode) -> Guard {
             return selected_stage(s, c) == 1 ? Guard{} : blocked("Encode is not the selected ready stage");
@@ -392,6 +400,17 @@ void reduce(Snapshot& next, RuntimeId runtime_id, const Event& event, std::vecto
         [&](events::AdmitInput) {
             ++s.admitted; s.input[index(s.admitted)] = InputState::Queued;
             record(ActionKind::AdmitInput, s.admitted);
+        },
+        [&](events::SealSpeech) {
+            // Output-only identity: never advance the media/KV ledger for EOF.
+            const Id id = s.admitted + 1, slot = first_free(s);
+            s.chunk[index(id)] = ChunkState::Hidden;
+            s.chunk_epoch[index(id)] = s.epoch;
+            s.slot_owner[index(slot)] = id;
+            ++s.slot_lease[index(slot)];
+            s.slot_state[index(slot)] = SlotState::Hidden;
+            s.phase = Phase::Listening;
+            record(ActionKind::SealSpeech, id);
         },
         [&](events::StartEncode) {
             const Id id = first_queued(s);
@@ -691,7 +710,7 @@ std::vector<Event> Runtime::enabled_events() const {
     require_owner_thread();
     const State& s = current_.state;
     std::vector<Event> candidates{
-        events::InitSystem{}, events::AdmitInput{}, events::StartEncode{},
+        events::InitSystem{}, events::AdmitInput{}, events::SealSpeech{}, events::StartEncode{},
         events::StartLlm{}, events::StartTts{}, events::StartT2w{}
     };
     for (const Job& job : s.jobs) {

@@ -54,14 +54,15 @@ C++ 的 `Snapshot{state, event}` 直接对应 TLA+ 规约中的 `Snapshot == [st
 
 ---
 
-## 3. 事件（24 个动作）与 `Effect` 映射
+## 3. 事件与 `Effect` 映射
 
 除终态空转（`TerminalStutter`）保持整个 `Snapshot` 原封不动外，所有成功提交（`ApplyStatus::Applied`）都会精确触发对应动作并更新一次 `Snapshot::event`：
 
 | 事件（`omni::events::*`） | 关键前置条件 | 状态变化与产生的 `Effect` |
 |---|---|---|
 | `InitSystem` | 仅 `Uninit` | 进入 `Active`，`epoch` 置为 1 |
-| `AdmitInput` | `Active`、未超 `num_inputs`、在途输入 `< input_capacity` | 分配下一个 `input_id`，标记为 `Queued` |
+| `AdmitInput` | `Active`、未封口、未超 `num_inputs`、在途输入 `< input_capacity` | 分配下一个 `input_id`，标记为 `Queued` |
+| `SealSpeech` | `Active`、`Speaking`、已接纳媒体全部提交且资源空闲；下一编号未使用。驱动还须确认该 epoch 的 TTS 有开放轮次 | 以 `admitted+1` 仅标识收尾输出，申请新租约，转 `Hidden`、相位切 `Listening`。不伪造媒体输入或修改 `committed`；该会话不再接纳新输入 |
 | `StartEncode` | 轮询选中 `Encode`、有 `Queued` 输入 | 选最小 `Queued` 输入，登记无槽位 `Encode` 任务 → `SubmitJob` |
 | `StartLlm` | 轮询选中 `LLM`、`committed + 1` 为 `Encoded`、有空槽位 | 选最小空闲 `slot`，`slot_lease` 加 1，登记 `LLM` 任务 → `SubmitJob` |
 | `StartTts` | 轮询选中 `TTS`、存在当前 `epoch` 的 `Hidden` 块 | 选最小 `id` 复用其持有槽位，登记 `TTS` 任务 → `SubmitJob` |
@@ -79,7 +80,7 @@ C++ 的 `Snapshot{state, event}` 直接对应 TLA+ 规约中的 `Snapshot == [st
 | `CompleteSuspend` | `Draining` 且任务/槽位/队列/待提交渲染全部排空 | 进入 `Suspended` |
 | `Resume` | `Suspended` | 回到 `Active`（不递增 `epoch`） |
 | `RequestClose` | `Active` / `Draining` / `Suspended` | 进入 `Closing`（`Close`）、`epoch` 加 1、取消旧输出、未开始输入转 `Aborted` → `CancelEpoch` |
-| `FinishScenario` | `Active`、全部输入已 `Done`、无活跃语音块且已全部排空 | 按正常关闭进入 `Closing` → `CancelEpoch` |
+| `FinishScenario` | `Active`、所有已接纳输入 `Done`，预算耗尽或提前封口尾音已结算，且资源全部排空 | 按正常关闭进入 `Closing` → `CancelEpoch` |
 | `ReportFault` | `allow_faults` 开启、处于可停止状态且未报过 `Fault` | 按故障关闭进入 `Closing`（`Fault`）、中止未开始输入与旧输出 → `CancelEpoch` |
 | `CompleteClose` | `Closing` 且全部任务/槽位/队列/待提交渲染已排空 | 按 `stop_reason` 进入 `Closed` 或 `Failed` |
 | `Quarantine` | `allow_faults` 开启、`Draining` 或 `Closing` 且仍有未结束 `jobs` | 进入 `Quarantined`、未结算输入标为 `Aborted`、保留在途 `jobs` 与槽位租约 |

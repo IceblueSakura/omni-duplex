@@ -5,7 +5,7 @@
 function(omni_replace_required var before after)
     string(FIND "${${var}}" "${before}" at)
     if(at EQUAL -1)
-        message(FATAL_ERROR "Pinned staged TTS seam changed: ${before}")
+        message(FATAL_ERROR "Pinned staged upstream seam changed: ${before}")
     endif()
     string(REPLACE "${before}" "${after}" replaced "${${var}}")
     set(${var} "${replaced}" PARENT_SCOPE)
@@ -32,4 +32,9 @@ omni_replace_required(generator "bool is_eos = (relative_idx == num_audio_tokens
 omni_replace_required(generator "return !output_audio_tokens.empty();" "return strict ? !sampling_failed && (sampled_eos || !output_audio_tokens.empty()) : !output_audio_tokens.empty();")
 
 set(staged_omni_source "${CMAKE_CURRENT_BINARY_DIR}/omni_private_overlay.cpp")
+# eval_id_with_hidden allocates with malloc, including for sampled stop tokens.
+# Own the returned block before filtering or taking any loop exit.
+set(sample_hidden "ctx_omni->n_past, hidden_states, sampled_token);\n\n            total_tokens_generated++;")
+omni_replace_required(tail "${sample_hidden}"
+    "ctx_omni->n_past, hidden_states, sampled_token);\n            std::unique_ptr<float, decltype(&std::free)> hidden_owner(hidden_states, std::free);\n\n            total_tokens_generated++;")
 file(GENERATE OUTPUT "${staged_omni_source}" CONTENT "${head}${generator}${tail}")

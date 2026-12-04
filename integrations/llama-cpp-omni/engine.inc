@@ -1,5 +1,6 @@
 // Included after the locked upstream omni.cpp, not compiled on its own.
 #include "engine.hpp"
+#include "vocoder_start.hpp"
 
 #include <cmath>
 #include <filesystem>
@@ -81,6 +82,10 @@ Engine::Engine(const EngineConfig& config) : impl_(std::make_unique<Impl>()) {
 }
 
 Engine::~Engine() = default;
+
+bool Engine::open_turn(std::uint64_t epoch) const {
+    return impl_->streaming && impl_->epoch == epoch && impl_->tts_part != 0;
+}
 
 void Engine::enter_epoch(std::uint64_t epoch) {
     if (impl_->epoch == epoch) return;
@@ -184,7 +189,11 @@ Tokens Engine::synthesize(Decoded& input) {
     return tokens;
 }
 
-Pcm Engine::waveform(const Tokens& input) {
+Pcm Engine::waveform(const Tokens& input, std::atomic_bool* vocoder_started) {
+    struct Signal {
+        explicit Signal(std::atomic_bool* active) { cpu_vocoder_active = active; }
+        ~Signal() { cpu_vocoder_active = nullptr; }
+    } signal(vocoder_started);
     auto& session = *impl_->context->token2wav_session;
     if (impl_->t2w_needs_prompt) {
         // reset() alone leaves upstream's stream unstarted. Re-prime only on

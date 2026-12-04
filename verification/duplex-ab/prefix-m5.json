@@ -1,0 +1,92 @@
+[
+  {
+    "pair": 1,
+    "side": "A",
+    "matched_decisions": 6,
+    "cpu_s": 7.136278791666666,
+    "footprint_mib": 3213.960678100586,
+    "latency_s": 6.034436917001585,
+    "frames": 116160
+  },
+  {
+    "pair": 1,
+    "side": "B",
+    "matched_decisions": 6,
+    "cpu_s": 7.27658875,
+    "footprint_mib": 3652.882781982422,
+    "latency_s": 6.375173042000824,
+    "frames": 116160
+  },
+  {
+    "pair": 2,
+    "side": "A",
+    "matched_decisions": 6,
+    "cpu_s": 7.906581000000001,
+    "footprint_mib": 3214.491928100586,
+    "latency_s": 6.060915957998077,
+    "frames": 116160
+  },
+  {
+    "pair": 2,
+    "side": "B",
+    "matched_decisions": 6,
+    "cpu_s": 7.61797375,
+    "footprint_mib": 3653.007827758789,
+    "latency_s": 6.501528625001811,
+    "frames": 116160
+  },
+  {
+    "pair": 3,
+    "side": "A",
+    "matched_decisions": 6,
+    "cpu_s": 7.494192458333334,
+    "footprint_mib": 3213.8043823242188,
+    "latency_s": 6.0639478330012935,
+    "frames": 116160
+  },
+  {
+    "pair": 3,
+    "side": "B",
+    "matched_decisions": 6,
+    "cpu_s": 7.240327708333335,
+    "footprint_mib": 3655.4922256469727,
+    "latency_s": 6.389865082997858,
+    "frames": 116160
+  },
+  {
+    "pair": 4,
+    "side": "A",
+    "matched_decisions": 6,
+    "cpu_s": 7.411384750000001,
+    "footprint_mib": 3213.4294052124023,
+    "latency_s": 6.045616291998158,
+    "frames": 116160
+  },
+  {
+    "pair": 4,
+    "side": "B",
+    "matched_decisions": 6,
+    "cpu_s": 7.29430475,
+    "footprint_mib": 3655.554702758789,
+    "latency_s": 6.367239874998631,
+    "frames": 116160
+  },
+  {
+    "pair": 5,
+    "side": "A",
+    "matched_decisions": 6,
+    "cpu_s": 7.257633250000001,
+    "footprint_mib": 3214.632553100586,
+    "latency_s": 6.03924783399998,
+    "frames": 116160
+  },
+  {
+    "pair": 5,
+    "side": "B",
+    "matched_decisions": 6,
+    "cpu_s": 7.279634083333333,
+    "footprint_mib": 3655.679702758789,
+    "latency_s": 6.357862542001385,
+    "frames": 116160
+  }
+]

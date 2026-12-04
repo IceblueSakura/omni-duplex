@@ -1,0 +1,127 @@
+{
+  "platform": "Apple M5 32 GiB / macOS 27.3; pinned stock Release+Metal with CoreML ON",
+  "input_units_per_worker": 8,
+  "pcm_frames_per_worker": 158400,
+  "full_windows_per_worker": 5,
+  "paired_decisions_and_audio_ranges_equal": true,
+  "pcm_bitwise_equal_in_pilot": false,
+  "pcm_quality_equivalence_verified": false,
+  "coreml_requested_compute_units": "CPUAndNeuralEngine",
+  "ane_prediction_placement_verified": false,
+  "trace": {
+    "coreml_activity_rows": 0,
+    "result": "MILCompilerForANE: ANECCompile() FAILED (11); successful Core ML predictions are not proof of ANE execution"
+  },
+  "pairs": [
+    {
+      "metal": {
+        "ready_s": 2.365169,
+        "first_pcm_s": 1.951444,
+        "five_seconds_pcm_s": 7.031061,
+        "token2mel_ms": 172.539,
+        "vocoder_ms": 175.59,
+        "window_ms": 348.139,
+        "worker_cpu_s": 11.536425,
+        "steady_mib": 3212.413803
+      },
+      "coreml_ane_requested": {
+        "ready_s": 3.669482,
+        "first_pcm_s": 1.966827,
+        "five_seconds_pcm_s": 6.979041,
+        "token2mel_ms": 155.748,
+        "vocoder_ms": 170.768,
+        "window_ms": 333.275,
+        "worker_cpu_s": 13.024016,
+        "steady_mib": 3991.023911
+      }
+    },
+    {
+      "metal": {
+        "ready_s": 2.130664,
+        "first_pcm_s": 1.958611,
+        "five_seconds_pcm_s": 7.003235,
+        "token2mel_ms": 172.15,
+        "vocoder_ms": 173.435,
+        "window_ms": 345.831,
+        "worker_cpu_s": 11.3587,
+        "steady_mib": 3212.054405
+      },
+      "coreml_ane_requested": {
+        "ready_s": 3.541077,
+        "first_pcm_s": 1.983818,
+        "five_seconds_pcm_s": 6.989056,
+        "token2mel_ms": 151.78,
+        "vocoder_ms": 173.072,
+        "window_ms": 326.176,
+        "worker_cpu_s": 12.964396,
+        "steady_mib": 3991.680183
+      }
+    },
+    {
+      "metal": {
+        "ready_s": 2.230855,
+        "first_pcm_s": 1.971906,
+        "five_seconds_pcm_s": 7.009268,
+        "token2mel_ms": 173.052,
+        "vocoder_ms": 177.504,
+        "window_ms": 350.562,
+        "worker_cpu_s": 12.253541,
+        "steady_mib": 3213.304497
+      },
+      "coreml_ane_requested": {
+        "ready_s": 3.824404,
+        "first_pcm_s": 2.09241,
+        "five_seconds_pcm_s": 7.004409,
+        "token2mel_ms": 156.511,
+        "vocoder_ms": 176.136,
+        "window_ms": 332.654,
+        "worker_cpu_s": 14.157387,
+        "steady_mib": 3992.633263
+      }
+    },
+    {
+      "metal": {
+        "ready_s": 2.331902,
+        "first_pcm_s": 1.974202,
+        "five_seconds_pcm_s": 7.023017,
+        "token2mel_ms": 172.371,
+        "vocoder_ms": 177.589,
+        "window_ms": 349.967,
+        "worker_cpu_s": 11.806735,
+        "steady_mib": 3211.913826
+      },
+      "coreml_ane_requested": {
+        "ready_s": 3.700876,
+        "first_pcm_s": 1.998125,
+        "five_seconds_pcm_s": 7.139734,
+        "token2mel_ms": 156.485,
+        "vocoder_ms": 194.158,
+        "window_ms": 350.651,
+        "worker_cpu_s": 15.627543,
+        "steady_mib": 3991.555183
+      }
+    },
+    {
+      "metal": {
+        "ready_s": 2.198686,
+        "first_pcm_s": 1.998314,
+        "five_seconds_pcm_s": 7.05515,
+        "token2mel_ms": 175.698,
+        "vocoder_ms": 181.354,
+        "window_ms": 357.059,
+        "worker_cpu_s": 11.906747,
+        "steady_mib": 3214.991951
+      },
+      "coreml_ane_requested": {
+        "ready_s": 3.794533,
+        "first_pcm_s": 1.998798,
+        "five_seconds_pcm_s": 6.979916,
+        "token2mel_ms": 154.606,
+        "vocoder_ms": 171.465,
+        "window_ms": 326.154,
+        "worker_cpu_s": 13.18522,
+        "steady_mib": 3990.992615
+      }
+    }
+  ]
+}

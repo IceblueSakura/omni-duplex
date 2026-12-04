@@ -48,11 +48,11 @@ if(OMNI_BUILD_EXAMPLES)
 endif()
 
 set(OMNI_LLAMA_CPP_OMNI_SOURCE "" CACHE PATH "Opt in to the native audio backend using the pinned llama.cpp-omni checkout")
+include(CTest)
 if(OMNI_LLAMA_CPP_OMNI_SOURCE)
     include(cmake/llama-cpp-omni.cmake)
 endif()
 
-include(CTest)
 if(BUILD_TESTING)
     add_executable(omni_runtime_tests tests/runtime_tests.cpp)
     target_link_libraries(omni_runtime_tests PRIVATE omni::runtime)

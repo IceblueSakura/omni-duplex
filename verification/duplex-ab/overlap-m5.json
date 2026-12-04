@@ -1,0 +1,137 @@
+{
+  "platform": "Apple M5 32 GiB / macOS 27.3; Release+Metal, CoreML OFF",
+  "inputs_per_worker": 24,
+  "release_period_s": 1,
+  "delivered_pcm_frames_per_worker": 576000,
+  "all_paired_decisions_and_wav_equal": true,
+  "pairs": [
+    {
+      "serial": {
+        "first_pcm_s": 1.983417,
+        "decision_p95_s": 1.569631,
+        "pcm_own_p95_s": 2.13703,
+        "pending_decisions_peak": 2,
+        "worker_cpu_s": 36.271848,
+        "peak_mib": 3656.898521,
+        "encode_during_t2w": 0,
+        "remaining_s": 2.617659
+      },
+      "overlap": {
+        "first_pcm_s": 1.995322,
+        "decision_p95_s": 0.886781,
+        "pcm_own_p95_s": 1.480089,
+        "pending_decisions_peak": 1,
+        "worker_cpu_s": 36.36383,
+        "peak_mib": 3655.648521,
+        "encode_during_t2w": 21,
+        "remaining_s": 1.796802
+      }
+    },
+    {
+      "serial": {
+        "first_pcm_s": 1.990576,
+        "decision_p95_s": 1.570889,
+        "pcm_own_p95_s": 2.15777,
+        "pending_decisions_peak": 2,
+        "worker_cpu_s": 36.452,
+        "peak_mib": 3655.476624,
+        "encode_during_t2w": 0,
+        "remaining_s": 2.647961
+      },
+      "overlap": {
+        "first_pcm_s": 1.995603,
+        "decision_p95_s": 0.814939,
+        "pcm_own_p95_s": 1.384913,
+        "pending_decisions_peak": 1,
+        "worker_cpu_s": 36.17839,
+        "peak_mib": 3655.398453,
+        "encode_during_t2w": 21,
+        "remaining_s": 1.70576
+      }
+    },
+    {
+      "serial": {
+        "first_pcm_s": 2.018905,
+        "decision_p95_s": 1.574184,
+        "pcm_own_p95_s": 2.146942,
+        "pending_decisions_peak": 2,
+        "worker_cpu_s": 36.708703,
+        "peak_mib": 3655.226624,
+        "encode_during_t2w": 0,
+        "remaining_s": 2.635484
+      },
+      "overlap": {
+        "first_pcm_s": 1.987724,
+        "decision_p95_s": 0.983712,
+        "pcm_own_p95_s": 1.572874,
+        "pending_decisions_peak": 1,
+        "worker_cpu_s": 36.973992,
+        "peak_mib": 3656.789101,
+        "encode_during_t2w": 21,
+        "remaining_s": 1.964497
+      }
+    },
+    {
+      "serial": {
+        "first_pcm_s": 2.000241,
+        "decision_p95_s": 1.716131,
+        "pcm_own_p95_s": 2.293548,
+        "pending_decisions_peak": 2,
+        "worker_cpu_s": 37.079328,
+        "peak_mib": 3655.679749,
+        "encode_during_t2w": 0,
+        "remaining_s": 2.789289
+      },
+      "overlap": {
+        "first_pcm_s": 2.005033,
+        "decision_p95_s": 1.003455,
+        "pcm_own_p95_s": 1.587007,
+        "pending_decisions_peak": 2,
+        "worker_cpu_s": 37.45365,
+        "peak_mib": 3655.460976,
+        "encode_during_t2w": 21,
+        "remaining_s": 2.037708
+      }
+    },
+    {
+      "serial": {
+        "first_pcm_s": 1.987829,
+        "decision_p95_s": 1.664134,
+        "pcm_own_p95_s": 2.245107,
+        "pending_decisions_peak": 2,
+        "worker_cpu_s": 36.930216,
+        "peak_mib": 3655.554726,
+        "encode_during_t2w": 0,
+        "remaining_s": 2.752544
+      },
+      "overlap": {
+        "first_pcm_s": 2.005929,
+        "decision_p95_s": 1.019363,
+        "pcm_own_p95_s": 1.610623,
+        "pending_decisions_peak": 2,
+        "worker_cpu_s": 37.351154,
+        "peak_mib": 3656.851578,
+        "encode_during_t2w": 21,
+        "remaining_s": 2.015931
+      }
+    }
+  ],
+  "metal_trace_6_units": {
+    "serial": {
+      "gpu_active_rows_by_channel": {
+        "Compute": 1199
+      },
+      "gpu_active_union_ms": 5433.908915,
+      "vocoder_cpu_samples": 936,
+      "intersect_target_gpu_active": 0
+    },
+    "overlap": {
+      "gpu_active_rows_by_channel": {
+        "Compute": 1048
+      },
+      "gpu_active_union_ms": 5224.67418,
+      "vocoder_cpu_samples": 938,
+      "intersect_target_gpu_active": 73
+    }
+  }
+}

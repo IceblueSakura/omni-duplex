@@ -686,6 +686,39 @@ void natural_listen_finishes_buffered_speech_without_cancelling_epoch() {
     step(runtime, ev::CompleteClose{});
 }
 
+void eof_tail_is_output_only_and_cannot_be_readmitted() {
+    for (bool cancel : {false, true}) {
+        Runtime runtime(Config{});
+        step(runtime, ev::InitSystem{});
+        reject(runtime, ev::SealSpeech{});
+        const auto p = ready(runtime);
+        reject(runtime, ev::SealSpeech{});
+        publish_and_reclaim(runtime, p);
+        step(runtime, ev::BeginRender{});
+        reject(runtime, ev::SealSpeech{});
+        step(runtime, ev::CommitRender{});
+        step(runtime, ev::SealSpeech{});
+        const auto state = runtime.snapshot().state;
+        CHECK(state.admitted == 1 && state.committed == 1 && state.input[1] == InputState::Absent);
+        CHECK(state.slot_lease[0] > p.llm.job.lease && state.epoch == p.llm.job.epoch);
+        reject(runtime, ev::SealSpeech{});
+        reject(runtime, ev::AdmitInput{});
+        reject(runtime, ev::FinishScenario{});
+        const auto tts = start(runtime, Stage::TTS);
+        CHECK(tts.job.id == 2);
+        complete(runtime, tts);
+        const auto t2w = start(runtime, Stage::T2W);
+        if (cancel) step(runtime, ev::UserInterrupt{});
+        step(runtime, ev::CompleteT2w{t2w, false});
+        step(runtime, ev::ReclaimSlot{1});
+        reject(runtime, ev::PublishAudio{2});
+        reject(runtime, ev::AdmitInput{});
+        reject(runtime, ev::SealSpeech{});
+        step(runtime, ev::FinishScenario{});
+        step(runtime, ev::CompleteClose{});
+    }
+}
+
 } // namespace
 
 int main() {
@@ -693,6 +726,7 @@ int main() {
         {"initial and terminal lifecycle", initial_and_terminal_lifecycle},
         {"pipeline identity and listen completion", pipeline_identity_and_listen_completion},
         {"natural listen flushes buffered speech in the original epoch", natural_listen_finishes_buffered_speech_without_cancelling_epoch},
+        {"EOF tail is not input and seals admission even after cancellation", eof_tail_is_output_only_and_cannot_be_readmitted},
         {"input and job backpressure", input_and_job_capacity_do_not_drop_work},
         {"round robin ready-stage competition", round_robin_selects_ready_stages},
         {"ordered publication and bounded audio", publication_order_and_bounded_audio_queue},
