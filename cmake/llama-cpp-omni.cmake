@@ -19,6 +19,7 @@ add_subdirectory("${OMNI_LLAMA_CPP_OMNI_SOURCE}" "${CMAKE_CURRENT_BINARY_DIR}/ll
 # Build a source overlay exporting only the pinned synchronous kernel seams.
 # The duplex engine itself is a separate target; the upstream checkout is untouched.
 set(bridge_dir "${PROJECT_SOURCE_DIR}/integrations/llama-cpp-omni")
+set(staged_omni_extra_sources)
 include("${CMAKE_CURRENT_LIST_DIR}/staged-omni-source.cmake")
 get_target_property(upstream_sources omni SOURCES)
 list(FIND upstream_sources omni.cpp original_tu)
@@ -27,23 +28,11 @@ if(original_tu EQUAL -1)
 endif()
 list(REMOVE_AT upstream_sources ${original_tu})
 
-set(t2w_relative "token2wav/token2wav-impl.cpp")
-set(t2w_source "${OMNI_LLAMA_CPP_OMNI_SOURCE}/tools/omni/${t2w_relative}")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${t2w_source}")
-file(READ "${t2w_source}" t2w)
-set(voc_compute "omni::flow::profile::ScopeTimer _t(\"voc.compute\");\n        const ggml_status st = ggml_backend_graph_compute(model->backend, gf);")
-omni_replace_required(t2w "${voc_compute}" [=[omni::flow::profile::ScopeTimer _t("voc.compute");
-        auto* active = omni::staged::cpu_vocoder_active;
-        if (active && !ggml_backend_is_cpu(model->backend)) active = nullptr;
-        if (active) active->store(true, std::memory_order_relaxed);
-        const ggml_status st = ggml_backend_graph_compute(model->backend, gf);
-        if (active) active->store(false, std::memory_order_relaxed);]=])
-set(staged_t2w "${CMAKE_CURRENT_BINARY_DIR}/token2wav_private_overlay.cpp")
-file(GENERATE OUTPUT "${staged_t2w}" CONTENT "#include \"${bridge_dir}/vocoder_start.hpp\"\n${t2w}")
+include("${CMAKE_CURRENT_LIST_DIR}/staged-token2wav-source.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/staged-audition-source.cmake")
 # The generated sources no longer live alongside upstream's private headers.
 target_include_directories(omni PRIVATE "${bridge_dir}" "${OMNI_LLAMA_CPP_OMNI_SOURCE}/tools/omni/token2wav")
-list(REMOVE_ITEM upstream_sources "${t2w_relative}")
-set_property(TARGET omni PROPERTY SOURCES ${upstream_sources} "${staged_omni_source}" "${staged_t2w}")
+set_property(TARGET omni PROPERTY SOURCES ${upstream_sources} "${staged_omni_source}" ${staged_omni_extra_sources})
 
 add_library(omni_duplex "${bridge_dir}/engine.cpp" "${bridge_dir}/duplex-api.cpp")
 target_link_libraries(omni_duplex PRIVATE omni omni::runtime)
@@ -54,6 +43,8 @@ add_executable(omni_audio_run "${bridge_dir}/run.cpp" "${bridge_dir}/audio_devic
 target_include_directories(omni_audio_run PRIVATE "${OMNI_LLAMA_CPP_OMNI_SOURCE}/vendor")
 target_link_libraries(omni_audio_run PRIVATE omni::runtime omni_duplex)
 if(APPLE)
+    find_library(OMNI_ACCELERATE Accelerate REQUIRED)
+    target_link_libraries(omni PRIVATE "${OMNI_ACCELERATE}")
     enable_language(OBJCXX)
     find_library(OMNI_FOUNDATION Foundation REQUIRED)
     add_executable(omni-duplex-helper "${PROJECT_SOURCE_DIR}/macos/Helper/main.cpp"

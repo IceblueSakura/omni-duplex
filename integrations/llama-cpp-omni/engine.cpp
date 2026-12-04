@@ -18,8 +18,8 @@ namespace {
 
 constexpr std::size_t chunk = 25, lookahead = 3, window_size = chunk + lookahead;
 constexpr std::int32_t silence_token = 4218;
-// At most one </unit> per decoder iteration, plus termination and media tags.
-constexpr int unit_control_reserve = 2 * max_decode_steps + 8;
+// At most one </unit> per decoder iteration, plus termination, deferred tail, and media tags.
+constexpr int unit_control_reserve = 2 * max_decode_steps + 12;
 
 struct FreeContext {
     void operator()(omni_context* context) const { free_native_bundle(context); }
@@ -38,6 +38,14 @@ struct ModelBundle::Impl {
     std::unique_ptr<omni_context, FreeContext> context;
     std::string prompt_cache;
     std::unique_ptr<audition_audio_f32, decltype(&audition_audio_f32_free)> voice{nullptr, audition_audio_f32_free};
+    std::vector<float> voice_embedding;
+    int voice_positions = 0;
+    ApmKvSnapshot apm_kv_snapshot;
+    std::string cached_prompt;
+    std::vector<std::uint8_t> cached_llm_kv;
+    TokenEmbCache token_embs;
+    int cached_n_keep = 0;
+    int cached_n_past = 0;
     int threads;
     std::atomic_bool leased{false};
     bool t2w_needs_prompt = false;
@@ -76,6 +84,23 @@ ModelBundle::ModelBundle(const BundleConfig& config) : impl_(std::make_shared<Im
     if (!tts_condition_graph_init(ctx)) {
         throw std::runtime_error("failed to initialize the TTS condition graph");
     }
+    const auto positions = audition_n_output_tokens(ctx->ctx_audio, mel);
+    if (positions <= 0) throw std::runtime_error("reference voice produced no APM positions");
+    const auto width = audition_n_mmproj_embd(ctx->ctx_audio);
+    impl_->voice_positions = positions;
+    impl_->voice_embedding.resize(static_cast<std::size_t>(positions) * width);
+    audition_whisper_clear_kv_cache(ctx->ctx_audio);
+    if (!audition_audio_encode(ctx->ctx_audio, impl_->threads, mel, impl_->voice_embedding.data())) {
+        throw std::runtime_error("failed to encode the reference voice");
+    }
+    const int ref_tokens = mel->nx / 2;
+    if (!apm_save_kv_snapshot(ctx->ctx_audio, ref_tokens, impl_->apm_kv_snapshot)) {
+        impl_->apm_kv_snapshot = {};
+    }
+    audition_whisper_clear_kv_cache(ctx->ctx_audio);
+    if (!load_token_emb_cache(ctx, impl_->token_embs)) {
+        impl_->token_embs = {};
+    }
 }
 
 ModelBundle::~ModelBundle() = default;
@@ -87,6 +112,7 @@ struct DuplexSession::Impl {
     int tts_part = 0;
     bool t2w_needs_prompt;
     std::vector<std::int32_t> pending = std::vector<std::int32_t>(lookahead, silence_token);
+    std::vector<std::int32_t> deferred_tail;
 
     Impl(std::shared_ptr<ModelBundle::Impl> loaded, bool stream)
         : bundle(std::move(loaded)), streaming(stream) {
@@ -118,26 +144,57 @@ DuplexSession::DuplexSession(ModelBundle& bundle, const SessionConfig& config) {
         }
         ctx->sliding_window_config.mode = staged_window_mode;
     }
-    const auto system = "<|im_start|>system\n" + config.system_prompt + "\n<|audio_start|>";
-    // Reference audio also seeds the streaming APM. Restore that state by
-    // encoding cached mel from empty KV, not by reusing just the LLM embedding.
-    auto* voice = bundle.impl_->voice.get();
-    const auto positions = audition_n_output_tokens(ctx->ctx_audio, voice);
-    if (positions <= 0) throw std::runtime_error("reference voice produced no APM positions");
-    const auto width = audition_n_mmproj_embd(ctx->ctx_audio);
-    std::vector<float> embedding(static_cast<std::size_t>(positions) * width);
-    if (!audition_audio_encode(ctx->ctx_audio, bundle.impl_->threads, voice, embedding.data())) {
-        throw std::runtime_error("failed to encode the reference voice");
+    // Reference audio also seeds the streaming APM. Restore that state via
+    // snapshot when available, falling back to re-encoding cached mel.
+    auto& b = *bundle.impl_;
+    if (!apm_restore_kv_snapshot(ctx->ctx_audio, b.apm_kv_snapshot)) {
+        audition_whisper_clear_kv_cache(ctx->ctx_audio);
+        auto* voice = b.voice.get();
+        const auto positions = audition_n_output_tokens(ctx->ctx_audio, voice);
+        if (positions <= 0) throw std::runtime_error("reference voice produced no APM positions");
+        const auto width = audition_n_mmproj_embd(ctx->ctx_audio);
+        b.voice_positions = positions;
+        b.voice_embedding.resize(static_cast<std::size_t>(positions) * width);
+        if (!audition_audio_encode(ctx->ctx_audio, b.threads, voice, b.voice_embedding.data())) {
+            throw std::runtime_error("failed to encode the reference voice");
+        }
+        apm_save_kv_snapshot(ctx->ctx_audio, voice->nx / 2, b.apm_kv_snapshot);
     }
-    if (!llm_prefill_text(ctx, system.c_str()) ||
-        !llm_prefill_embeddings(ctx, embedding.data(), positions) ||
-        !llm_prefill_text(ctx, "<|audio_end|><|im_end|>\n")) {
-        throw std::runtime_error("failed to prefill duplex system prompt and voice");
+
+    bool restored = false;
+    if (!b.cached_llm_kv.empty() && b.cached_prompt == config.system_prompt) {
+        const auto copied = llama_state_seq_set_data(ctx->ctx_llama, b.cached_llm_kv.data(), b.cached_llm_kv.size(), 0);
+        if (copied > 0) {
+            ctx->n_keep = b.cached_n_keep;
+            ctx->n_past = b.cached_n_past;
+            restored = true;
+        }
     }
-    // Preserve the same system/user boundary as the pinned duplex template.
-    ctx->n_keep = ctx->n_past;
-    if (!llm_prefill_text(ctx, "<|im_start|>user\n")) {
-        throw std::runtime_error("failed to prefill duplex user prefix");
+    if (!restored) {
+        const auto system = "<|im_start|>system\n" + config.system_prompt + "\n<|audio_start|>";
+        if (!llm_prefill_text(ctx, system.c_str()) ||
+            !llm_prefill_embeddings(ctx, b.voice_embedding.data(), b.voice_positions) ||
+            !llm_prefill_text(ctx, "<|audio_end|><|im_end|>\n")) {
+            throw std::runtime_error("failed to prefill duplex system prompt and voice");
+        }
+        // Preserve the same system/user boundary as the pinned duplex template.
+        ctx->n_keep = ctx->n_past;
+        if (!llm_prefill_text(ctx, "<|im_start|>user\n")) {
+            throw std::runtime_error("failed to prefill duplex user prefix");
+        }
+        llama_synchronize(ctx->ctx_llama);
+        const std::size_t state_size = llama_state_seq_get_size(ctx->ctx_llama, 0);
+        if (state_size > 0) {
+            std::vector<std::uint8_t> state(state_size);
+            const std::size_t written = llama_state_seq_get_data(ctx->ctx_llama, state.data(), state.size(), 0);
+            if (written > 0) {
+                state.resize(written);
+                b.cached_llm_kv = std::move(state);
+                b.cached_prompt = config.system_prompt;
+                b.cached_n_keep = ctx->n_keep;
+                b.cached_n_past = ctx->n_past;
+            }
+        }
     }
     sliding_window_register_system_prompt(ctx);
     llama_synchronize(ctx->ctx_llama);
@@ -221,28 +278,72 @@ Decoded DuplexSession::decode(Encoded& input, bool last_input, UnitFlags flags) 
     }
     const auto visual_positions = input.overview.size() / width;
     if (input.overview.size() % width != 0) throw std::runtime_error("VPM embedding width does not match the LLM");
+    const int prev_tail_n = static_cast<int>(impl_->deferred_tail.size());
+    const int n_past_before = ctx->n_past;
     const bool sliding = ctx->sliding_window_config.mode == staged_window_mode;
     if (sliding) {
-        const std::size_t needed = unit_control_reserve + static_cast<std::size_t>(input.positions) + visual_positions;
+        const std::size_t needed = unit_control_reserve + static_cast<std::size_t>(prev_tail_n)
+            + static_cast<std::size_t>(input.positions) + visual_positions;
         const auto free = static_cast<std::int64_t>(llama_n_ctx_seq(ctx->ctx_llama)) - ctx->n_past;
         if (free < 0 || needed > static_cast<std::size_t>(free)) {
             throw std::runtime_error("unit exceeds the reserved LLM KV space");
         }
         sliding_window_register_unit_start(ctx);
     }
-    const auto text = [&](const char* s) { return llm_prefill_text(ctx, s); };
-    bool prefix_ok;
-    if (input.overview.empty()) {
-        prefix_ok = text("<unit>");
+    const auto& b = *impl_->bundle;
+    const bool can_fuse = b.token_embs.valid()
+        && b.token_embs.width == width
+        && std::all_of(impl_->deferred_tail.begin(), impl_->deferred_tail.end(),
+                       [&](std::int32_t tok) {
+                           return b.token_embs.token_embs.find(tok) != b.token_embs.token_embs.end();
+                       });
+    bool prefix_ok = false;
+    if (can_fuse) {
+        const auto& prefix_emb = input.overview.empty() ? b.token_embs.unit_emb : b.token_embs.unit_image_emb;
+        const auto& image_end = b.token_embs.image_end_emb;
+        const std::size_t tail_floats = static_cast<std::size_t>(prev_tail_n) * width;
+        const std::size_t extra_floats = input.overview.empty()
+            ? 0
+            : (input.overview.size() + image_end.size());
+        std::vector<float> fused;
+        fused.reserve(tail_floats + prefix_emb.size() + extra_floats + input.embedding.size());
+        for (const std::int32_t tok : impl_->deferred_tail) {
+            const auto& row = b.token_embs.token_embs.at(tok);
+            fused.insert(fused.end(), row.begin(), row.end());
+        }
+        fused.insert(fused.end(), prefix_emb.begin(), prefix_emb.end());
+        if (!input.overview.empty()) {
+            fused.insert(fused.end(), input.overview.begin(), input.overview.end());
+            fused.insert(fused.end(), image_end.begin(), image_end.end());
+        }
+        fused.insert(fused.end(), input.embedding.begin(), input.embedding.end());
+        const int total_pos = static_cast<int>(fused.size() / static_cast<std::size_t>(width));
+        prefix_ok = llm_prefill_embeddings(ctx, fused.data(), total_pos);
     } else {
-        prefix_ok = text("<unit><image>") && llm_prefill_embeddings(ctx, input.overview.data(),
-            static_cast<int>(visual_positions)) && text("</image>");
+        const auto text = [&](const char* s) { return llm_prefill_text(ctx, s); };
+        prefix_ok = llm_prefill_tokens(ctx, impl_->deferred_tail);
+        if (prefix_ok) {
+            if (input.overview.empty()) {
+                prefix_ok = text("<unit>");
+            } else {
+                prefix_ok = text("<unit><image>") && llm_prefill_embeddings(ctx, input.overview.data(),
+                    static_cast<int>(visual_positions)) && text("</image>");
+            }
+        }
+        prefix_ok = prefix_ok && llm_prefill_embeddings(ctx, input.embedding.data(), input.positions);
+    }
+    if (prefix_ok) {
+        impl_->deferred_tail.clear();
+        if (sliding && prev_tail_n > 0) {
+            if (!ctx->unit_history.empty()) ctx->unit_history.back().length += prev_tail_n;
+            else ctx->system_preserve_length += prev_tail_n;
+            ctx->pending_unit_start_cache_len = n_past_before + prev_tail_n;
+        }
     }
     Decoded decoded;
     bool eos = false;
     const bool ok = prefix_ok
-        && llm_prefill_embeddings(ctx, input.embedding.data(), input.positions)
-        && llm_decode(ctx, decoded, eos, flags.force_listen);
+        && llm_decode(ctx, decoded, eos, flags.force_listen, impl_->deferred_tail);
     llama_synchronize(ctx->ctx_llama);
     if (!ok) throw std::runtime_error("duplex LLM prefill or decode failed");
 
@@ -261,9 +362,21 @@ std::optional<KvTelemetry> DuplexSession::maintain_kv() {
     auto* ctx = impl_->context();
     const auto& window = ctx->sliding_window_config;
     if (window.mode != staged_window_mode) return std::nullopt;
-    if (ctx->n_past > window.high_water_tokens &&
-        (!sliding_window_enforce(ctx) || ctx->n_past > window.low_water_tokens)) {
-        throw std::runtime_error("LLM KV slide did not reach its low watermark");
+    if (ctx->n_past + static_cast<int>(impl_->deferred_tail.size()) > window.high_water_tokens) {
+        if (!impl_->deferred_tail.empty()) {
+            const int tail_n = static_cast<int>(impl_->deferred_tail.size());
+            if (!llm_prefill_tokens(ctx, impl_->deferred_tail)) {
+                throw std::runtime_error("failed to flush deferred LLM tail tokens before KV slide");
+            }
+            llama_synchronize(ctx->ctx_llama);
+            if (!ctx->unit_history.empty()) ctx->unit_history.back().length += tail_n;
+            else ctx->system_preserve_length += tail_n;
+            impl_->deferred_tail.clear();
+        }
+        if (ctx->n_past > window.high_water_tokens &&
+            (!sliding_window_enforce(ctx) || ctx->n_past > window.low_water_tokens)) {
+            throw std::runtime_error("LLM KV slide did not reach its low watermark");
+        }
     }
     return kv_status();
 }

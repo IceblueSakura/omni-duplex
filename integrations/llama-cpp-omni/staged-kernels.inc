@@ -60,19 +60,74 @@ void clear_native_session(omni_context* ctx) {
     ctx->tts_condition_embeddings.clear();
     ctx->tts_condition_length = 0;
     ctx->tts_condition_saved = false;
-    ctx->token2wav_session->reset();
+}
+
+bool load_token_emb_cache(omni_context* ctx, TokenEmbCache& out) {
+    out = {};
+    if (!ctx || !ctx->ctx_llama) return false;
+
+    const llama_model* model = llama_get_model(ctx->ctx_llama);
+    const int hidden = llama_model_n_embd(model);
+    if (!model || hidden <= 0) return false;
+
+    auto load_text = [&](const char* text, std::vector<float>& dst, int& n_pos) -> bool {
+        std::vector<llama_token> toks = common_tokenize(ctx->ctx_llama, text, false, true);
+        if (toks.empty()) return false;
+        dst.resize(toks.size() * static_cast<std::size_t>(hidden));
+        if (llama_model_token_embd(model, toks.data(), static_cast<int32_t>(toks.size()), dst.data()) != 0) {
+            dst.clear();
+            return false;
+        }
+        n_pos = static_cast<int>(toks.size());
+        return true;
+    };
+
+    out.width = hidden;
+    if (!load_text("<unit>", out.unit_emb, out.unit_pos) ||
+        !load_text("<unit><image>", out.unit_image_emb, out.unit_image_pos) ||
+        !load_text("</image>", out.image_end_emb, out.image_end_pos)) {
+        out = {};
+        return false;
+    }
+
+    const llama_token special_ids[] = {
+        ctx->special_token_listen,
+        ctx->special_token_unit_end,
+        ctx->special_token_chunk_eos,
+        ctx->special_token_chunk_tts_eos,
+        ctx->special_token_turn_eos,
+        ctx->special_token_tts_eos,
+        ctx->special_token_eos,
+    };
+    for (llama_token id : special_ids) {
+        if (id >= 0 && out.token_embs.find(id) == out.token_embs.end()) {
+            std::vector<float> row(static_cast<std::size_t>(hidden));
+            if (llama_model_token_embd(model, &id, 1, row.data()) == 0) {
+                out.token_embs.emplace(static_cast<std::int32_t>(id), std::move(row));
+            }
+        }
+    }
+
+    return out.valid();
 }
 
 bool llm_prefill_text(omni_context* ctx, const char* text) {
     return eval_string(ctx, ctx->params, text, ctx->params->n_batch, &ctx->n_past, false);
 }
 
+bool llm_prefill_tokens(omni_context* ctx, const std::vector<std::int32_t>& tokens) {
+    if (tokens.empty()) return true;
+    std::vector<llama_token> tmp(tokens.begin(), tokens.end());
+    return eval_tokens(ctx, ctx->params, tmp, ctx->params->n_batch, &ctx->n_past);
+}
+
 bool llm_prefill_embeddings(omni_context* ctx, float* data, int positions) {
     return prefill_with_emb(ctx, ctx->params, data, positions, ctx->params->n_batch, &ctx->n_past);
 }
 
-bool llm_decode(omni_context* ctx, Decoded& output, bool& end_of_turn, bool force_listen) {
-    return duplex_do_decode(ctx, ctx->params, "", -1, &output, &end_of_turn, force_listen);
+bool llm_decode(omni_context* ctx, Decoded& output, bool& end_of_turn, bool force_listen,
+                std::vector<std::int32_t>& deferred_tail) {
+    return duplex_do_decode(ctx, ctx->params, "", -1, &output, &end_of_turn, force_listen, &deferred_tail);
 }
 
 bool tts_sample(omni_context* ctx, const std::vector<float>& embeddings, int count, int width,

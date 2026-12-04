@@ -2,6 +2,11 @@
 
 #include "engine.hpp"
 
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
 struct omni_context;
 struct omni_embed;
 struct audition_ctx;
@@ -21,14 +26,45 @@ inline constexpr int max_decode_steps = 32;
 // sliding policy. The source overlay disables its implicit in-decode crop.
 inline constexpr char staged_window_mode[] = "staged-turn";
 
+struct ApmKvSnapshot {
+    int iter = 0;
+    int ref_tokens = 0;
+    int n_layer = 0;
+    int n_state = 0;
+    int cache_size = 0;
+    std::size_t elem_bytes = 0;
+    std::vector<std::uint8_t> k_bytes;
+    std::vector<std::uint8_t> v_bytes;
+};
+
+struct TokenEmbCache {
+    int width = 0;
+    std::vector<float> unit_emb;
+    std::vector<float> unit_image_emb;
+    std::vector<float> image_end_emb;
+    int unit_pos = 0;
+    int unit_image_pos = 0;
+    int image_end_pos = 0;
+    std::unordered_map<std::int32_t, std::vector<float>> token_embs;
+
+    bool valid() const {
+        return width > 0 && unit_pos > 0 && unit_image_pos > 0 && image_end_pos > 0;
+    }
+};
+
 // Narrow, synchronous entry points to the pinned kernels. The caller fences
 // llama work before reporting completion to Runtime.
 omni_context* load_native_bundle(const BundleConfig&);
 void free_native_bundle(omni_context*);
 void clear_native_session(omni_context*);
+bool apm_save_kv_snapshot(audition_ctx*, int ref_tokens, ApmKvSnapshot& out);
+bool apm_restore_kv_snapshot(audition_ctx*, const ApmKvSnapshot& snap);
+bool load_token_emb_cache(omni_context*, TokenEmbCache& out);
 bool llm_prefill_text(omni_context*, const char*);
+bool llm_prefill_tokens(omni_context*, const std::vector<std::int32_t>& tokens);
 bool llm_prefill_embeddings(omni_context*, float*, int positions);
-bool llm_decode(omni_context*, Decoded& output, bool& end_of_turn, bool force_listen);
+bool llm_decode(omni_context*, Decoded& output, bool& end_of_turn, bool force_listen,
+                std::vector<std::int32_t>& deferred_tail);
 bool tts_sample(omni_context*, const std::vector<float>& embeddings, int count, int width,
                 int part, std::vector<std::int32_t>& output, bool final);
 
