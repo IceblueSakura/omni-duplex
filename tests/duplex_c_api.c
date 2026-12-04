@@ -1,0 +1,138 @@
+// Real MiniCPM-o, compiled as C. The verifier supplies public PCM16LE fixtures.
+#define _POSIX_C_SOURCE 200809L
+#include "omni/duplex.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define CHECK(condition) do { if (!(condition)) { \
+    fprintf(stderr, "%s:%d: %s (%s)\n", __FILE__, __LINE__, #condition, od_last_error()); exit(1); \
+} } while (0)
+
+typedef int16_t unit[OD_PCM_INPUT_FRAMES];
+typedef struct output {
+    uint64_t frames, decisions;
+    char text[8192];
+    size_t text_size;
+    int nonzero, prefetches;
+} output;
+
+static void read_unit(const char* path, unit samples) {
+    unsigned char bytes[2 * OD_PCM_INPUT_FRAMES];
+    FILE* file = fopen(path, "rb");
+    CHECK(file && fread(bytes, 1, sizeof bytes, file) == sizeof bytes && fgetc(file) == EOF);
+    CHECK(fclose(file) == 0);
+    for (size_t i = 0; i < OD_PCM_INPUT_FRAMES; ++i) samples[i] = (int16_t)(bytes[2*i] | (bytes[2*i+1] << 8));
+}
+
+static od_event receive(od_session* session, od_event_kind target, output* seen) {
+    struct timespec now, start, tick = {0, 1000000};
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    for (;;) {
+        od_event event;
+        const od_status status = od_session_poll(session, &event);
+        if (status == OD_OK) {
+            if (event.kind == OD_FAULTED) fprintf(stderr, "session fault: %.*s\n", (int)event.text_size, event.text);
+            CHECK(event.kind != OD_FAULTED);
+            if (event.kind == OD_DECISION && seen) {
+                CHECK(event.unit_seq == ++seen->decisions && event.has_kv);
+                CHECK(event.text_size + 1 < sizeof seen->text - seen->text_size);
+                memcpy(seen->text + seen->text_size, event.text, event.text_size);
+                seen->text_size += event.text_size;
+                seen->text[seen->text_size++] = '\n';
+            }
+            if (event.kind == OD_AUDIO_PCM) {
+                CHECK(seen && event.pcm && event.frames > 0);
+                seen->frames += event.frames;
+                for (size_t i = 0; i < event.frames; ++i) if (event.pcm[i]) seen->nonzero = 1;
+            }
+            if (event.kind == OD_INPUT_CREDIT && event.prefetch) { CHECK(seen); ++seen->prefetches; }
+            if (event.kind == target) return event;
+            CHECK(event.kind != OD_CLOSED);
+        } else {
+            CHECK(status == OD_AGAIN);
+            nanosleep(&tick, NULL);
+        }
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0 && now.tv_sec - start.tv_sec < 30);
+    }
+}
+
+static output converse(od_session* session, unit* samples, size_t count, int pause) {
+    output result = {0};
+    CHECK(od_session_command(session, OD_START) == OD_OK);
+    const od_event ready = receive(session, OD_SESSION_READY, NULL);
+    CHECK(ready.has_kv && ready.kv.used == ready.kv.system_preserved && ready.kv.used > 0);
+    od_event credit = receive(session, OD_INPUT_CREDIT, NULL);
+    CHECK(od_session_push(session, credit.unit_seq, credit.epoch, samples[0], OD_PCM_INPUT_FRAMES - 1, 0) == OD_INVALID_ARGUMENT);
+    if (pause) {
+        CHECK(od_session_command(session, OD_SUSPEND) == OD_OK);
+        const od_event suspended = receive(session, OD_SUSPENDED, NULL);
+        CHECK(suspended.epoch == credit.epoch + 1 && suspended.has_kv && suspended.kv.used == ready.kv.used);
+        CHECK(od_session_push(session, credit.unit_seq, credit.epoch, samples[0], OD_PCM_INPUT_FRAMES, 0) == OD_BLOCKED);
+        CHECK(od_session_command(session, OD_RESUME) == OD_OK);
+        CHECK(receive(session, OD_RESUMED, NULL).epoch == suspended.epoch);
+        credit = receive(session, OD_INPUT_CREDIT, NULL);
+        CHECK(credit.epoch == suspended.epoch);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        CHECK(credit.unit_seq == i + 1);
+        CHECK(od_session_push(session, credit.unit_seq, credit.epoch, samples[i], OD_PCM_INPUT_FRAMES, 0) == OD_OK);
+        CHECK(od_session_push(session, credit.unit_seq, credit.epoch, samples[i], OD_PCM_INPUT_FRAMES, 0) == OD_BLOCKED);
+        credit = receive(session, OD_INPUT_CREDIT, &result);
+    }
+    CHECK(od_session_command(session, OD_FINISH) == OD_OK);
+    const od_event closed = receive(session, OD_CLOSED, &result);
+    CHECK(closed.admitted == count && closed.committed == count && !closed.aborted);
+    CHECK(result.decisions == count && result.frames > 0 && result.nonzero);
+    return result;
+}
+
+int main(int argc, char** argv) {
+    CHECK(argc >= 5);
+    const size_t count = (size_t)(argc - 3);
+    unit* samples = calloc(count, sizeof *samples);
+    CHECK(samples);
+    for (size_t i = 0; i < count; ++i) read_unit(argv[i+3], samples[i]);
+
+    od_bundle_options config = od_default_bundle_options();
+    config.model_path = argv[1];
+    config.reference_audio_path = argv[2];
+    od_bundle* bundle = NULL;
+    CHECK(od_bundle_open(&config, &bundle) == OD_OK && bundle);
+
+    od_session_options options = od_default_session_options();
+    options.session_id = "first";
+    options.startup_listen = 1;
+    od_session *first = NULL, *second = NULL;
+    CHECK(od_session_create(bundle, &options, &first) == OD_OK);
+    options.session_id = "second";
+    CHECK(od_session_create(bundle, &options, &second) == OD_BLOCKED && !second);
+    const output a = converse(first, samples, count, 1);
+    options.overlap_encode = 0;
+    CHECK(od_session_create(bundle, &options, &second) == OD_OK); // before destroying the old session handle
+    CHECK(od_session_destroy(first) == OD_OK);
+    const output b = converse(second, samples, count, 0);
+    CHECK(od_session_destroy(second) == OD_OK);
+    CHECK(a.frames == b.frames && a.text_size == b.text_size && !memcmp(a.text, b.text, a.text_size));
+    CHECK(a.prefetches > 0 && b.prefetches == 0);
+    printf("PASS C ABI: two in-memory sessions, matching decisions and %llu PCM frames; suspend revoked credit\n",
+           (unsigned long long)b.frames);
+
+    options.session_id = "abort";
+    od_session* abort_session = NULL;
+    CHECK(od_session_create(bundle, &options, &abort_session) == OD_OK);
+    CHECK(od_session_command(abort_session, OD_START) == OD_OK);
+    od_event credit = receive(abort_session, OD_INPUT_CREDIT, NULL);
+    CHECK(od_session_push(abort_session, credit.unit_seq, credit.epoch, samples[0], OD_PCM_INPUT_FRAMES, OD_FORCE_LISTEN) == OD_OK);
+    CHECK(od_session_destroy(abort_session) == OD_BLOCKED);
+    CHECK(od_session_command(abort_session, OD_ABORT) == OD_OK);
+    od_event closed = receive(abort_session, OD_CLOSED, NULL);
+    CHECK(closed.aborted && closed.admitted == 1 && closed.committed == 0);
+    CHECK(od_session_destroy(abort_session) == OD_OK);
+    CHECK(od_bundle_destroy(bundle) == OD_OK);
+    free(samples);
+    puts("PASS C ABI: abort settled admitted input without pretending to run Encode");
+    return 0;
+}

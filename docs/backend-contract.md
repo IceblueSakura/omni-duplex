@@ -6,6 +6,8 @@
 
 当前原生计算目标 `omni_duplex` 与锁定的上游源分开编译。`DuplexLM` 直接交付拥有 token 与 hidden 的 `ConditionChunk`，不经上游语音线程队列；`common_params` 只留在私有上游适配层。`ModelBundle` 持有权重和参考音色特征，同一时刻只允许一个 `DuplexSession` 使用其可变上下文。正常结束并排空后清理 APM/LLM/TTS 与 Token2Wav 会话状态；下一轮从内存参考音色重新播种 APM，再预填充 LLM，不重载权重。P0 的 CLI 宿主仍每轮启动一个进程；这里的进程内复用不等同于 App/Helper 已具备常驻功能。
 
+复用同一计算后端的 [C ABI 与常驻 Helper](helper-protocol.md) 已接入内存 PCM；面向最终 App 的文件授权、沙盒与 Finder 验收独立于 P0 和无界面测试。
+
 ---
 
 ## 1. 单控制线程所有权

@@ -6,5 +6,7 @@ let package = Package(
     products: [
         .library(name: "OmniSessionHost", targets: ["OmniSessionHost"]),
         .executable(name: "omni-session-host", targets: ["SessionCLI"]),
+        .executable(name: "omni-helper-check", targets: ["HelperCheck"]),
     ],
-    targets: [.target(name: "OmniSessionHost"), .executableTarget(name: "SessionCLI", dependencies: ["OmniSessionHost"])])
+    targets: [.target(name: "OmniSessionHost"), .executableTarget(name: "SessionCLI", dependencies: ["OmniSessionHost"]),
+              .executableTarget(name: "HelperCheck", dependencies: ["OmniSessionHost"])])

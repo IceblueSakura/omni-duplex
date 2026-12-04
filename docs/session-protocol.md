@@ -2,6 +2,7 @@
 
 > [!NOTE]
 > 本文记录**现行已验证的 P0 CLI/NDJSON 进程协议**（`omni_audio_run --session`，预声明文件或内置 `--mic` 采样，调试落盘）。面向 App 集成与脱离传统 `llama.cpp` 的目标**纯内存 `ModelBundle / DuplexSession` 契约**（App 拥有硬件音视频 I/O、默认零落盘、权重常驻与 `Suspend / Resume`），见 [需求与会话契约](requirements-and-duplex-session.md)。
+> 常驻进程与内存 PCM 的实现和最新验收范围见 [Helper 协议](helper-protocol.md)。
 
 每个会话一个 `omni_audio_run` 子进程。宿主生成 UUID；直到旧进程退出并处理完事件管道，才允许开启下一轮。这样设备任务无法确认完成时，仍然可以隔离资源并退出原进程，而不退出 App。`RuntimeId` 是进程内标识，**不能**用来区分进程重启后的会话。
 

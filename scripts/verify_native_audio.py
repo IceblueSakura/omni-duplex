@@ -79,6 +79,7 @@ def main():
     parser.add_argument("--model", type=Path, required=True, help="MiniCPM-o 4.5 LLM GGUF in its full model directory")
     parser.add_argument("--output", type=Path, required=True, help="new evidence directory")
     parser.add_argument("--bundle-probe", type=Path, help="also verify real in-process session reuse with this binary")
+    parser.add_argument("--c-api-probe", type=Path, help="also exercise the memory PCM C ABI with this binary")
     parser.add_argument("--play", action="store_true", help="also play the streaming run through the macOS output device")
     args = parser.parse_args()
     out = args.output.resolve()
@@ -204,7 +205,7 @@ def main():
     replay(interrupted)
     print(f"PASS stream-interrupt: suppressed={stale} and rendered={resumed} after re-priming; trace accepted", flush=True)
 
-    if args.bundle_probe:
+    if args.bundle_probe or args.c_api_probe:
         units = []
         for i, path in enumerate(inputs):
             with wave.open(str(path), "rb") as audio:
@@ -213,12 +214,18 @@ def main():
                 unit = out / f"bundle-{i}.pcm"
                 unit.write_bytes(audio.readframes(16000))
                 units.append(unit)
-        log = out / "bundle.log"
-        run_logged([args.bundle_probe.resolve(), args.model.resolve(), assets / "default_ref_audio/default_ref_audio.wav",
-                    *units], log, timeout=180)
-        for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
-            if line.startswith("PASS "):
-                print(line, flush=True)
+        for label, probe in (("bundle", args.bundle_probe), ("c-api", args.c_api_probe)):
+            if not probe:
+                continue
+            run = out / label
+            run.mkdir()
+            log = out / f"{label}.log"
+            run_logged([probe.resolve(), args.model.resolve(), assets / "default_ref_audio/default_ref_audio.wav",
+                        *units], log, timeout=180, cwd=run)
+            require(not list(run.iterdir()), f"{label}: probe wrote files in {run}")
+            for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("PASS "):
+                    print(line, flush=True)
 
 
 if __name__ == "__main__":

@@ -109,6 +109,7 @@ public:
     // Owner-thread checkpoint: call after LLM retires, while Active and before
     // dispatching another LLM write. On resume, service it before new LLM work.
     std::optional<KvTelemetry> maintain_kv();
+    std::optional<KvTelemetry> kv_status() const; // only without an LLM writer
     Tokens synthesize(Decoded& input);
     Pcm waveform(const Tokens& input, std::atomic_bool* vocoder_started);
 

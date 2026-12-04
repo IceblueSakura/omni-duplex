@@ -1,6 +1,8 @@
 #include "engine.hpp"
 #include "audio_device.hpp"
 #include "session_wire.hpp"
+#include "staged-backend.hpp"
+#include "model-files.hpp"
 
 #include "omni/backend.hpp"
 #include "omni/trace.hpp"
@@ -167,23 +169,13 @@ Options parse(int argc, char** argv, int first) {
     return options;
 }
 
-std::string input_file(const fs::path& path) {
-    if (!fs::is_regular_file(path)) throw std::runtime_error("required file not found: " + path.string());
-    return fs::absolute(path).string();
-}
-
 BundleConfig bundle_config(const Options& options) {
-    const auto root = fs::absolute(options.model).parent_path();
     const bool visual = std::any_of(options.inputs.begin(), options.inputs.end(), [](const FileUnit& u) { return !u.image.empty(); });
     if (visual && options.overlap_encode) throw std::invalid_argument("--overlap-encode is currently audio-only");
-    (void)input_file(root / "tts/MiniCPM-o-4_5-projector-F16.gguf");
-    for (const auto* file : {"encoder.gguf", "flow_matching.gguf", "flow_extra.gguf", "prompt_cache.gguf", "hifigan2.gguf"}) {
-        (void)input_file(root / "token2wav-gguf" / file);
-    }
-    return {.model = input_file(options.model), .audio_model = input_file(root / "audio/MiniCPM-o-4_5-audio-F16.gguf"),
-            .tts_model = input_file(root / "tts/MiniCPM-o-4_5-tts-F16.gguf"), .voice = input_file(options.reference),
-            .gpu_layers = options.gpu_layers, .vocoder_device = options.vocoder_device,
-            .vision_model = visual ? input_file(root / "vision/MiniCPM-o-4_5-vision-F16.gguf") : ""};
+    auto config = bundle_files(options.model, options.reference, visual);
+    config.gpu_layers = options.gpu_layers;
+    config.vocoder_device = options.vocoder_device;
+    return config;
 }
 
 std::ofstream output_file(const fs::path& path) {
@@ -221,138 +213,6 @@ private:
     fs::path path_;
     std::ofstream out_;
     std::size_t frames_ = 0;
-};
-
-class LlamaBackend final : public BackendPort {
-    using Payload = std::variant<std::monostate, Encoded, Decoded, Tokens, Pcm>;
-    struct Lane {
-        std::optional<JobToken> token;
-        std::future<Payload> work;
-    };
-
-public:
-    LlamaBackend(RuntimeId id, const std::vector<FileUnit>& inputs, Id count, ModelBundle& bundle,
-                 const SessionConfig& config, bool overlap_encode)
-        : id_(id), inputs_(inputs), count_(count), session_(bundle, config), streaming_(config.streaming),
-          overlap_encode_(overlap_encode) {}
-
-    void capture(std::vector<std::int16_t> unit) { capture_ = std::move(unit); }
-
-    bool open_turn() const { return session_.open_turn(epoch_); }
-    std::optional<KvTelemetry> maintain_kv() { return session_.maintain_kv(); }
-    bool forcing_listen() const { return force_listen_; }
-    void set_force_listen(bool enabled) { force_listen_ = enabled; }
-    void set_listen_prob_scale(float scale) { listen_prob_scale_ = scale; }
-    void prepare_tail(Id id) {
-        payload_ = Decoded{.speaks = true, .listen = true, .finish_turn = true};
-        payload_id_ = id;
-    }
-
-    SubmitStatus try_submit(const JobToken& token) override {
-        if (token.runtime_id != id_) return SubmitStatus::WrongRuntime;
-        const auto& job = token.job;
-        const auto stage = static_cast<std::size_t>(job.stage);
-        if (stage >= last_id_.size() || job.id == 0 || job.id > count_ ||
-            job.epoch != epoch_ || job.gate != Life::Active) return SubmitStatus::Invalid;
-        if (job.stage == Stage::Encode ? (job.slot != 0 || job.lease != 0) : (job.slot != 1 || job.lease == 0)) {
-            return SubmitStatus::Invalid;
-        }
-        if (job.id <= last_id_[stage]) return SubmitStatus::Duplicate;
-        auto& line = lane(job.stage);
-        if (line.token) return SubmitStatus::CapacityExceeded;
-        if (job.stage == Stage::Encode) {
-            if (encoded_ || (speech_.token && (!overlap_encode_ || speech_.token->job.stage != Stage::T2W))) {
-                return SubmitStatus::CapacityExceeded;
-            }
-            line.work = std::async(std::launch::async, [this, job]() -> Payload {
-                // APM is input state: it neither reads nor switches the acoustic epoch.
-                return inputs_.empty() ? session_.encode(capture_) : session_.encode(inputs_[job.id - 1]);
-            });
-        } else {
-            if (encode_.token) return SubmitStatus::CapacityExceeded;
-            if (job.stage == Stage::LLM ? (!encoded_ || job.id != last_id_[0])
-                                         : (stage != payload_.index() || job.id != payload_id_)) {
-                return SubmitStatus::Invalid;
-            }
-            vocoder_started_.store(false, std::memory_order_relaxed);
-            line.work = std::async(std::launch::async, [this, job, force_listen = force_listen_, scale = listen_prob_scale_]() -> Payload {
-                session_.enter_epoch(job.epoch);
-                switch (job.stage) {
-                    case Stage::LLM: {
-                        auto flags = inputs_.empty() ? UnitFlags{} : inputs_[job.id - 1].flags;
-                        flags.force_listen = flags.force_listen || force_listen;
-                        session_.set_listen_prob_scale(scale);
-                        return session_.decode(*encoded_, job.id == count_, flags);
-                    }
-                    case Stage::TTS: return session_.synthesize(std::get<Decoded>(payload_));
-                    case Stage::T2W: return session_.waveform(std::get<Tokens>(payload_),
-                                                            overlap_encode_ ? &vocoder_started_ : nullptr);
-                    case Stage::Encode: break;
-                }
-                throw std::logic_error("unrecognized speech stage");
-            });
-        }
-        last_id_[stage] = job.id;
-        line.token = token;
-        return SubmitStatus::Accepted;
-    }
-
-    void notify_cancel(Epoch epoch) noexcept override { epoch_ = std::max(epoch_, epoch); }
-
-    std::optional<BackendCompletion> poll_completion() override {
-        // Process speech first so a prefetched embedding never delays PCM.
-        for (auto* line : {&speech_, &encode_}) {
-            if (!line->work.valid() || line->work.wait_for(0s) != std::future_status::ready) continue;
-            auto result = line->work.get(); // join; a failed worker cannot assert safe completion
-            BackendCompletion completion{*line->token};
-            if (line == &encode_) {
-                encoded_ = std::get<Encoded>(std::move(result));
-                return completion;
-            }
-            if (completion.token.job.stage == Stage::LLM) encoded_.reset();
-            payload_ = std::move(result);
-            payload_id_ = completion.token.job.id;
-            if (const auto* decoded = std::get_if<Decoded>(&payload_); decoded && decoded->speaks) {
-                completion.decision = decoded->listen && streaming_ ? Decision::ListenWithTail : Decision::Speak;
-            }
-            if (const auto* pcm = std::get_if<Pcm>(&payload_)) completion.has_pcm = !pcm->samples.empty();
-            return completion;
-        }
-        return {};
-    }
-
-    bool wait_activity(Stage stage) { return lane(stage).work.wait_for(5ms) == std::future_status::ready; }
-    bool encode_pending() const { return encode_.token.has_value(); }
-    bool vocoder_started() const { return vocoder_started_.load(std::memory_order_relaxed); }
-
-    void retire(const JobToken& token) {
-        auto& line = lane(token.job.stage);
-        if (line.token != token) throw std::logic_error("Runtime retired an unmatched backend job");
-        line.token.reset();
-    }
-
-    const Payload& payload() const { return payload_; }
-    void clear() { payload_.emplace<std::monostate>(); }
-
-private:
-    Lane& lane(Stage stage) { return stage == Stage::Encode ? encode_ : speech_; }
-    RuntimeId id_;
-    const std::vector<FileUnit>& inputs_;
-    Id count_;
-    std::vector<std::int16_t> capture_;
-    DuplexSession session_;
-    bool streaming_;
-    bool overlap_encode_;
-    bool force_listen_ = false;
-    float listen_prob_scale_ = 1.0f;
-    std::atomic_bool vocoder_started_{};
-    std::optional<Encoded> encoded_;
-    Payload payload_;
-    Id payload_id_ = 0;
-    Epoch epoch_ = 1;
-    std::array<Id, 4> last_id_{};
-    // Join both before destroying storage or the engine if unwinding.
-    Lane speech_, encode_;
 };
 
 void run(const Options& options, const BundleConfig& bundle_args, SessionWire* wire) {

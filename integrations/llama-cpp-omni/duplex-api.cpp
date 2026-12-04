@@ -1,0 +1,443 @@
+#include "omni/duplex.h"
+
+#include "model-files.hpp"
+#include "staged-backend.hpp"
+
+#include <cstdio>
+#include <deque>
+#include <limits>
+
+namespace {
+using namespace omni;
+using namespace omni::staged;
+namespace ev = omni::events;
+
+thread_local char last_error[512]{};
+od_status fail(od_status status, const char* message) noexcept {
+    std::snprintf(last_error, sizeof last_error, "%s", message);
+    return status;
+}
+
+template<class F> od_status protect(F&& fn) noexcept {
+    try { return fn(); }
+    catch (const std::invalid_argument& e) { return fail(OD_INVALID_ARGUMENT, e.what()); }
+    catch (const std::exception& e) { return fail(OD_ERROR, e.what()); }
+    catch (...) { return fail(OD_ERROR, "unknown native exception"); }
+}
+
+template<class H, class F> od_status owned(H* handle, F&& fn) noexcept {
+    if (!handle) return fail(OD_INVALID_ARGUMENT, "null handle");
+    if (handle->owner != std::this_thread::get_id()) return fail(OD_WRONG_THREAD, "handle belongs to its creating thread");
+    return protect(std::forward<F>(fn));
+}
+
+struct OwnedEvent {
+    od_event value{};
+    std::string text;
+    std::vector<int16_t> pcm;
+};
+
+void kv_payload(od_event& event, const std::optional<KvTelemetry>& kv) {
+    if (!kv) return;
+    event.has_kv = 1;
+    event.kv = {kv->used, kv->capacity, kv->system_preserved, kv->dropped_turns, kv->dropped_units};
+}
+
+od_stage wire_stage(Stage stage) {
+    switch (stage) {
+        case Stage::Encode: return OD_ENCODE;
+        case Stage::LLM: return OD_LLM;
+        case Stage::TTS: return OD_TTS;
+        case Stage::T2W: return OD_TOKEN2WAV;
+    }
+    throw std::logic_error("unknown backend stage");
+}
+
+const std::vector<FileUnit> memory_input;
+constexpr std::size_t event_capacity = 8;
+static_assert(OD_PCM_INPUT_FRAMES == OD_PCM_INPUT_HZ && OD_PCM_INPUT_HZ == capture_rate && OD_PCM_OUTPUT_HZ == sample_rate);
+} // namespace
+
+struct od_bundle {
+    const std::thread::id owner = std::this_thread::get_id();
+    ModelBundle weights;
+    explicit od_bundle(const BundleConfig& config) : weights(config) {}
+};
+
+struct od_session {
+    const std::thread::id owner = std::this_thread::get_id();
+    const std::string id;
+    const bool overlap_encode;
+    Runtime runtime;
+    std::unique_ptr<LlamaBackend> backend;
+    std::deque<OwnedEvent> pending;
+    OwnedEvent delivered;
+    std::optional<std::pair<Id, Epoch>> credit;
+    bool credit_prefetch = false;
+    bool finishing = false;
+    bool aborted = false;
+    bool quarantined = false;
+    std::string failure;
+
+    od_session(ModelBundle& bundle, std::string identity, const SessionConfig& config, bool overlap)
+        : id(std::move(identity)), overlap_encode(overlap),
+          runtime(Config{.input_capacity = 1, .max_jobs = overlap ? 2u : 1u, .allow_faults = true, .rolling = true}),
+          backend(std::make_unique<LlamaBackend>(runtime.runtime_id(), memory_input,
+              std::numeric_limits<Id>::max(), bundle, config, overlap)) {}
+
+    OwnedEvent& emit(od_event_kind kind, Epoch epoch, Id seq = 0) {
+        auto& item = pending.emplace_back();
+        item.value.kind = kind;
+        item.value.epoch = epoch;
+        item.value.unit_seq = seq;
+        return item;
+    }
+
+    void revoke_credit() {
+        credit.reset();
+        credit_prefetch = false;
+        std::erase_if(pending, [](const OwnedEvent& e) { return e.value.kind == OD_INPUT_CREDIT || e.value.kind == OD_INPUT_IDLE; });
+    }
+
+    void apply(const Event& event) {
+        auto result = runtime.apply(event);
+        if (!result.applied()) throw std::logic_error(result.message);
+        for (const auto& effect : result.effects) {
+            if (const auto* submit = std::get_if<effects::SubmitJob>(&effect)) {
+                if (backend->try_submit(submit->token) != SubmitStatus::Accepted) {
+                    throw std::runtime_error("native backend rejected a committed job");
+                }
+                const auto& job = submit->token.job;
+                emit(OD_STAGE, job.epoch, job.id).value.stage = wire_stage(job.stage);
+            } else if (const auto* retire = std::get_if<effects::JobRetired>(&effect)) {
+                backend->retire(retire->token);
+            } else if (const auto* cancel = std::get_if<effects::CancelEpoch>(&effect)) {
+                backend->notify_cancel(cancel->new_epoch);
+                revoke_credit();
+                std::erase_if(pending, [](const OwnedEvent& e) {
+                    return e.value.kind == OD_DECISION || e.value.kind == OD_AUDIO_PCM;
+                });
+            } else if (const auto* accept = std::get_if<effects::AudioAccepted>(&effect)) {
+                const auto& pcm = std::get<Pcm>(backend->payload());
+                auto& item = emit(OD_AUDIO_PCM, accept->audio.accepted_epoch, accept->audio.id);
+                item.value.final = pcm.final;
+                item.pcm.reserve(pcm.samples.size());
+                for (float sample : pcm.samples) {
+                    item.pcm.push_back(static_cast<int16_t>(std::clamp(sample, -1.0f, 1.0f) * 32767));
+                }
+            }
+        }
+    }
+
+    void complete(const BackendCompletion& completion) {
+        apply(completion_event(completion));
+        if (completion.token.job.stage != Stage::LLM) return;
+        const auto state = runtime.snapshot().state;
+        if (state.life != Life::Active) return;
+        const auto kv = backend->maintain_kv();
+        if (completion.token.job.epoch != state.epoch) return;
+        auto& decision = emit(OD_DECISION, state.epoch, completion.token.job.id);
+        switch (completion.decision) {
+            case Decision::Listen: decision.value.decision = OD_LISTEN; break;
+            case Decision::Speak: decision.value.decision = OD_SPEAK; break;
+            case Decision::ListenWithTail: decision.value.decision = OD_LISTEN_WITH_TAIL; break;
+        }
+        decision.text = std::get<Decoded>(backend->payload()).text;
+        kv_payload(decision.value, kv);
+    }
+
+    bool grant(const State& state, bool prefetch) {
+        if (state.life != Life::Active || finishing || state.admitted != state.committed ||
+            state.admitted == std::numeric_limits<Id>::max() - 1) return false;
+        if (credit) {
+            if (!credit_prefetch || prefetch) return false;
+            credit_prefetch = false;
+            emit(OD_INPUT_IDLE, credit->second, credit->first);
+            return true;
+        }
+        credit = {state.admitted + 1, state.epoch};
+        credit_prefetch = prefetch;
+        emit(OD_INPUT_CREDIT, state.epoch, credit->first).value.prefetch = prefetch;
+        return true;
+    }
+
+    // Advance only when the consumer has taken the last event. In particular,
+    // BeginRender and CommitRender remain separate owner transactions.
+    bool advance() {
+        if (!backend || quarantined) return false;
+        if (const auto done = backend->poll_completion()) {
+            complete(*done);
+            return true;
+        }
+        const auto state = runtime.snapshot().state;
+        if (state.life == Life::Uninit) return false;
+        const auto speech = std::find_if(state.jobs.begin(), state.jobs.end(), [](const Job& job) {
+            return job.stage != Stage::Encode;
+        });
+        if (speech != state.jobs.end()) {
+            if (overlap_encode && state.life == Life::Active && speech->stage == Stage::T2W && backend->vocoder_started()) {
+                for (const auto& event : runtime.enabled_events()) {
+                    if (std::holds_alternative<ev::StartEncode>(event)) { apply(event); return true; }
+                }
+                return grant(state, /*prefetch*/ true);
+            }
+            return false;
+        }
+
+        const auto enabled = runtime.enabled_events();
+        // Even with an Encode outstanding, finish committing the previous
+        // PCM before the next LLM can replace the shared speech payload.
+        for (const auto& event : enabled) {
+            if (std::holds_alternative<ev::PublishAudio>(event) || std::holds_alternative<ev::ReclaimSlot>(event) ||
+                std::holds_alternative<ev::BeginRender>(event) || std::holds_alternative<ev::CommitRender>(event)) {
+                apply(event);
+                return true;
+            }
+        }
+        if (!state.jobs.empty()) return false;
+        for (const auto& event : enabled) {
+            if (std::holds_alternative<ev::StartEncode>(event) || std::holds_alternative<ev::StartLlm>(event) ||
+                std::holds_alternative<ev::StartTts>(event) || std::holds_alternative<ev::StartT2w>(event)) {
+                apply(event);
+                return true;
+            }
+        }
+        if (state.life == Life::Draining) {
+            apply(ev::CompleteSuspend{});
+            kv_payload(emit(OD_SUSPENDED, state.epoch).value, backend->kv_status());
+        } else if (state.life == Life::Suspended && finishing) {
+            apply(ev::RequestClose{});
+        } else if (state.life == Life::Closing) {
+            apply(ev::CompleteClose{});
+            backend.reset(); // safe reset before terminal event and bundle reuse
+            if (state.stop_reason == StopReason::Fault) {
+                auto& item = emit(OD_FAULTED, state.epoch);
+                item.value.fault = OD_ERROR;
+                item.text = failure;
+            } else {
+                auto& item = emit(OD_CLOSED, state.epoch).value;
+                item.admitted = state.admitted;
+                item.committed = state.committed;
+                item.aborted = aborted;
+            }
+        } else if (state.life == Life::Active && finishing) {
+            if (backend->open_turn()) {
+                apply(ev::SealSpeech{});
+                backend->prepare_tail(state.admitted + 1);
+            } else {
+                apply(ev::FinishScenario{});
+            }
+        } else {
+            return grant(state, /*prefetch*/ false);
+        }
+        return true;
+    }
+
+    od_status native_failure(const char* what) noexcept {
+        try {
+            failure = what;
+            const auto state = runtime.snapshot().state;
+            if (!state.jobs.empty()) quarantined = true;
+            if (state.life == Life::Uninit || state.life == Life::Closed || state.life == Life::Failed) {
+                return fail(OD_ERROR, what);
+            }
+            if (state.stop_reason != StopReason::Fault) apply(ev::ReportFault{});
+            if (quarantined) {
+                apply(ev::Quarantine{});
+                auto& item = emit(OD_FAULTED, runtime.snapshot().state.epoch);
+                item.value.fault = OD_QUARANTINED;
+                item.text = failure;
+            }
+        } catch (...) {
+            quarantined = true; // cannot establish safe retirement/reuse
+        }
+        return fail(quarantined ? OD_QUARANTINED : OD_ERROR, what);
+    }
+
+    template<class F> od_status execute(F&& fn) noexcept {
+        try { return fn(); }
+        catch (const std::exception& e) { return native_failure(e.what()); }
+        catch (...) { return native_failure("unknown session exception"); }
+    }
+
+    od_status command(od_command command) {
+        const auto state = runtime.snapshot().state;
+        if (quarantined) return OD_QUARANTINED;
+        const auto reserve = command == OD_FORCE_LISTEN_ON ? 2u : 1u;
+        if (pending.size() + reserve > event_capacity) return fail(OD_BLOCKED, "poll pending events before issuing another command");
+        const bool active = state.life == Life::Active && !finishing;
+        switch (command) {
+            case OD_START:
+                if (state.life != Life::Uninit) break;
+                apply(ev::InitSystem{});
+                kv_payload(emit(OD_SESSION_READY, 1).value, backend->kv_status());
+                return OD_OK;
+            case OD_INTERRUPT:
+            case OD_FORCE_LISTEN_ON:
+            case OD_FORCE_LISTEN_OFF: {
+                if (!active) break;
+                const bool enabled = command == OD_FORCE_LISTEN_ON;
+                const bool cancel = command == OD_INTERRUPT || (enabled && !backend->forcing_listen());
+                const auto epoch = state.epoch + (cancel ? 1 : 0);
+                if (cancel) {
+                    apply(ev::UserInterrupt{});
+                    emit(OD_INTERRUPTED, epoch);
+                }
+                if (command != OD_INTERRUPT) {
+                    backend->set_force_listen(enabled);
+                    emit(OD_FORCE_LISTEN_CHANGED, epoch).value.force_listen = enabled;
+                }
+                return OD_OK;
+            }
+            case OD_SUSPEND:
+                if (!active) break;
+                apply(ev::BeginSuspend{});
+                return OD_OK;
+            case OD_RESUME:
+                if (state.life != Life::Suspended || finishing) break;
+                apply(ev::Resume{});
+                kv_payload(emit(OD_RESUMED, state.epoch).value, backend->maintain_kv());
+                return OD_OK;
+            case OD_FINISH:
+            case OD_ABORT:
+                if (state.life != Life::Active && state.life != Life::Draining && state.life != Life::Suspended) break;
+                finishing = true;
+                revoke_credit();
+                if (command == OD_ABORT) {
+                    aborted = true;
+                    apply(ev::RequestClose{});
+                }
+                return OD_OK;
+            default: return fail(OD_INVALID_ARGUMENT, "unknown session command");
+        }
+        return fail(OD_BLOCKED, "command unavailable in the current lifecycle");
+    }
+};
+
+extern "C" {
+od_bundle_options od_default_bundle_options(void) {
+    return {sizeof(od_bundle_options), nullptr, nullptr, 4096, 99, 4, "gpu:0"};
+}
+od_session_options od_default_session_options(void) {
+    return {sizeof(od_session_options), nullptr, nullptr, 3, 0, 0, 1};
+}
+const char* od_last_error(void) { return last_error; }
+
+od_status od_bundle_open(const od_bundle_options* options, od_bundle** out) {
+    return protect([&] {
+        if (!out) return fail(OD_INVALID_ARGUMENT, "null bundle output");
+        *out = nullptr;
+        if (!options || options->struct_size != sizeof(*options) || !options->model_path ||
+            !options->reference_audio_path || !options->token2wav_device || options->n_ctx <= 0 ||
+            options->n_threads <= 0 || options->n_gpu_layers < 0) {
+            return fail(OD_INVALID_ARGUMENT, "invalid bundle options");
+        }
+        const auto device = std::string_view(options->token2wav_device);
+        if (device != "gpu:0" && device != "cpu") return fail(OD_INVALID_ARGUMENT, "unknown Token2Mel device");
+        const std::filesystem::path model(options->model_path), voice(options->reference_audio_path);
+        if (!model.is_absolute() || !voice.is_absolute()) return fail(OD_INVALID_ARGUMENT, "model and voice paths must be absolute");
+        auto config = bundle_files(model, voice, /*vision*/ false);
+        config.n_ctx = options->n_ctx;
+        config.gpu_layers = options->n_gpu_layers;
+        config.n_threads = options->n_threads;
+        config.vocoder_device = device;
+        *out = new od_bundle(config);
+        return OD_OK;
+    });
+}
+
+od_status od_bundle_destroy(od_bundle* bundle) {
+    return owned(bundle, [&] { delete bundle; return OD_OK; });
+}
+
+od_status od_session_create(od_bundle* bundle, const od_session_options* options, od_session** out) {
+    return owned(bundle, [&] {
+        if (!out) return fail(OD_INVALID_ARGUMENT, "null session output");
+        *out = nullptr;
+        if (!options || options->struct_size != sizeof(*options) || !options->session_id ||
+            !*options->session_id || std::string_view(options->session_id).size() > 64 ||
+            (options->overlap_encode != 0 && options->overlap_encode != 1)) {
+            return fail(OD_INVALID_ARGUMENT, "invalid session options");
+        }
+        SessionConfig config;
+        if (options->system_prompt) config.system_prompt = options->system_prompt;
+        config.startup_listen = options->startup_listen;
+        config.sliding_window = SlidingWindow{options->kv_high_water, options->kv_low_water};
+        try { *out = new od_session(bundle->weights, options->session_id, config, options->overlap_encode != 0); }
+        catch (const std::invalid_argument&) { throw; }
+        catch (const std::logic_error& e) { return fail(OD_BLOCKED, e.what()); }
+        return OD_OK;
+    });
+}
+
+od_status od_session_command(od_session* session, od_command command) {
+    return owned(session, [&] { return session->execute([&] { return session->command(command); }); });
+}
+
+od_status od_session_set_listen_prob_scale(od_session* session, float scale) {
+    return owned(session, [&] {
+        if (session->quarantined) return OD_QUARANTINED;
+        if (!(scale >= 0 && scale <= max_listen_prob_scale)) return fail(OD_INVALID_ARGUMENT, "invalid listen_prob_scale");
+        if (session->runtime.snapshot().state.life != Life::Active || session->finishing) return OD_BLOCKED;
+        session->backend->set_listen_prob_scale(scale);
+        return OD_OK;
+    });
+}
+
+od_status od_session_push(od_session* session, uint64_t seq, uint64_t epoch,
+                          const int16_t* pcm, size_t frames, uint32_t flags) {
+    return owned(session, [&] {
+        if (session->quarantined) return OD_QUARANTINED;
+        if (!pcm || frames != OD_PCM_INPUT_FRAMES || (flags & ~OD_FORCE_LISTEN)) {
+            return fail(OD_INVALID_ARGUMENT, "expected one PCM16 unit and supported flags");
+        }
+        if (session->credit != std::pair{seq, epoch}) return fail(OD_BLOCKED, "missing or stale input credit");
+        std::vector<int16_t> owned_pcm(pcm, pcm + frames);
+        return session->execute([&] {
+            session->backend->capture(std::move(owned_pcm), {.force_listen = (flags & OD_FORCE_LISTEN) != 0});
+            session->credit.reset();
+            session->apply(ev::AdmitInput{});
+            return OD_OK;
+        });
+    });
+}
+
+od_status od_session_poll(od_session* session, od_event* out) {
+    return owned(session, [&] {
+        if (!out) return fail(OD_INVALID_ARGUMENT, "null event output");
+        if (session->pending.empty() && !session->quarantined) {
+            const auto status = session->execute([&] {
+                session->advance();
+                return OD_OK;
+            });
+            if (status != OD_OK && session->pending.empty()) return status;
+        }
+        if (session->pending.empty()) return session->quarantined ? OD_QUARANTINED : OD_AGAIN;
+        session->delivered = std::move(session->pending.front());
+        session->pending.pop_front();
+        const auto& item = session->delivered;
+        *out = item.value;
+        out->session_id = session->id.c_str();
+        if (out->kind == OD_DECISION || out->kind == OD_FAULTED) {
+            out->text = item.text.c_str();
+            out->text_size = item.text.size();
+        }
+        if (out->kind == OD_AUDIO_PCM) {
+            out->pcm = item.pcm.data();
+            out->frames = item.pcm.size();
+        }
+        return OD_OK;
+    });
+}
+
+od_status od_session_destroy(od_session* session) {
+    return owned(session, [&] {
+        if (session->quarantined) return OD_QUARANTINED;
+        if (session->backend && session->runtime.snapshot().state.life != Life::Uninit) {
+            return fail(OD_BLOCKED, "finish or abort and drain the session before destroy");
+        }
+        delete session;
+        return OD_OK;
+    });
+}
+} // extern "C"

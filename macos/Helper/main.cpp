@@ -1,0 +1,365 @@
+#include "omni/duplex.h"
+#include "model-directory.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <array>
+#include <cerrno>
+#include <csignal>
+#include <cstdint>
+#include <cstdlib>
+#include <fcntl.h>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <poll.h>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
+
+namespace {
+using json = nlohmann::json;
+using Bytes = std::vector<std::uint8_t>;
+constexpr std::uint8_t control = 1, input_pcm = 2, output_pcm = 3;
+constexpr std::size_t max_input = 65536 + 1, max_output = 1024 * 1024;
+constexpr std::size_t pcm_prefix = 28; // generation, seq, epoch, flags
+
+template<class T> T le(std::span<const uint8_t> bytes, std::size_t offset = 0) {
+    T value = 0;
+    for (std::size_t i = 0; i < sizeof(T); ++i) value |= static_cast<T>(bytes[offset + i]) << (8 * i);
+    return value;
+}
+
+template<class T> void append_le(Bytes& bytes, T value) {
+    for (std::size_t i = 0; i < sizeof(T); ++i) bytes.push_back(static_cast<uint8_t>(value >> (8 * i)));
+}
+
+class Frames {
+public:
+    Frames() {
+        // Model diagnostics use stdout too. Reserve the original descriptor
+        // for framed events and route those diagnostics to stderr instead.
+        output_ = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+        const int flags = fcntl(STDIN_FILENO, F_GETFL);
+        if (output_ < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0 || flags < 0 ||
+            fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) < 0) {
+            throw std::runtime_error("cannot configure Helper stdio pipes");
+        }
+    }
+    ~Frames() { close(output_); }
+    Frames(const Frames&) = delete;
+    Frames& operator=(const Frames&) = delete;
+
+    std::optional<Bytes> next() {
+        for (;;) {
+            if (pending_.size() >= sizeof(uint32_t)) {
+                const auto size = le<uint32_t>(pending_);
+                if (size == 0 || size > max_input) throw std::runtime_error("invalid Helper frame length");
+                if (pending_.size() >= sizeof(uint32_t) + size) {
+                    const auto first = pending_.begin() + sizeof(uint32_t), last = first + size;
+                    Bytes frame(first, last);
+                    pending_.erase(pending_.begin(), last);
+                    return frame;
+                }
+            }
+            std::array<uint8_t, 8192> bytes;
+            const auto n = read(STDIN_FILENO, bytes.data(), bytes.size());
+            if (n > 0) pending_.insert(pending_.end(), bytes.begin(), bytes.begin() + n);
+            else if (n == 0) std::_Exit(EXIT_FAILURE); // abandoned, not a successful close
+            else if (errno == EAGAIN || errno == EWOULDBLOCK) return std::nullopt;
+            else if (errno != EINTR) throw std::runtime_error("Helper input read failed");
+        }
+    }
+
+    void event(std::string_view name, json fields = json::object()) const {
+        fields["event"] = name;
+        fields["v"] = 1;
+        const auto value = fields.dump(-1, ' ', false, json::error_handler_t::replace);
+        send(control, {reinterpret_cast<const uint8_t*>(value.data()), value.size()});
+    }
+
+    void pcm(uint64_t generation, const od_event& event) const {
+        if (event.frames > (max_output - 1 - pcm_prefix) / sizeof(int16_t)) {
+            throw std::runtime_error("Helper output PCM exceeds the frame limit");
+        }
+        Bytes data;
+        data.reserve(pcm_prefix + event.frames * sizeof(int16_t));
+        append_le(data, generation);
+        append_le(data, event.unit_seq);
+        append_le(data, event.epoch);
+        append_le(data, static_cast<uint32_t>(event.final != 0));
+        for (std::size_t i = 0; i < event.frames; ++i) append_le(data, static_cast<uint16_t>(event.pcm[i]));
+        send(output_pcm, data);
+    }
+
+private:
+    void send(uint8_t kind, std::span<const uint8_t> data) const {
+        if (data.size() >= (kind == control ? max_input : max_output)) throw std::runtime_error("Helper output too large");
+        Bytes header;
+        append_le(header, static_cast<uint32_t>(data.size() + 1));
+        header.push_back(kind);
+        write_all(header);
+        write_all(data);
+    }
+    void write_all(std::span<const uint8_t> data) const {
+        while (!data.empty()) {
+            const auto n = write(output_, data.data(), data.size());
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) std::_Exit(EXIT_FAILURE); // host lost; never unwind unknown work
+            data = data.subspan(static_cast<std::size_t>(n));
+        }
+    }
+    int output_ = -1;
+    Bytes pending_;
+};
+
+int32_t field_int(const json& request, const char* key, int32_t fallback) {
+    const auto field = request.find(key);
+    if (field == request.end()) return fallback;
+    if (!field->is_number_integer()) throw std::invalid_argument("expected an integer field");
+    const auto n = field->get<double>(); // all valid int32 values are exact
+    if (n < std::numeric_limits<int32_t>::min() || n > std::numeric_limits<int32_t>::max()) {
+        throw std::invalid_argument("integer field outside int32 range");
+    }
+    return static_cast<int32_t>(n);
+}
+
+std::string c_string(std::string value) {
+    if (value.find('\0') != std::string::npos) throw std::invalid_argument("embedded NUL in a control string");
+    return value;
+}
+
+class Helper {
+public:
+    void run() {
+        frames_.event("hello", {{"capture_rate", OD_PCM_INPUT_HZ}, {"playback_rate", OD_PCM_OUTPUT_HZ}});
+        while (running_) {
+            const auto frame = frames_.next();
+            if (frame) receive(*frame);
+            if (!running_) break;
+            if (!deliver() && !frame) {
+                pollfd ready{STDIN_FILENO, POLLIN, 0};
+                if (poll(&ready, 1, session_ ? 1 : -1) < 0 && errno != EINTR) {
+                    throw std::runtime_error("Helper input poll failed");
+                }
+            }
+        }
+    }
+
+private:
+    void reject(std::string_view op, const char* message) const {
+        frames_.event("rejected", {{"op", op}, {"reason", message}, {"generation", generation_}});
+    }
+
+    void checked(std::string_view op, od_status status) const {
+        if (status == OD_OK) return;
+        if (status == OD_QUARANTINED) {
+            frames_.event("faulted", {{"life", "quarantined"}, {"generation", generation_}, {"reason", od_last_error()}});
+            std::_Exit(EXIT_FAILURE);
+        }
+        reject(op, *od_last_error() ? od_last_error() : "command unavailable");
+    }
+
+    void receive(std::span<const uint8_t> frame) {
+        const auto body = frame.subspan(1);
+        if (frame.front() == input_pcm) {
+            if (!session_ || body.size() != pcm_prefix + 2 * OD_PCM_INPUT_FRAMES || le<uint64_t>(body) != generation_) {
+                reject("push_unit", "invalid PCM or stale session generation");
+                return;
+            }
+            std::array<int16_t, OD_PCM_INPUT_FRAMES> pcm;
+            for (std::size_t i = 0; i < pcm.size(); ++i) pcm[i] = static_cast<int16_t>(le<uint16_t>(body, pcm_prefix + i * 2));
+            checked("push_unit", od_session_push(session_, le<uint64_t>(body, 8), le<uint64_t>(body, 16), pcm.data(),
+                                                  pcm.size(), le<uint32_t>(body, 24)));
+            return;
+        }
+        if (frame.front() != control) { reject("", "unknown input frame type"); return; }
+        const auto request = json::parse(body.begin(), body.end(), nullptr, false);
+        std::string op;
+        try {
+            if (!request.is_object() || field_int(request, "v", 0) != 1) throw std::invalid_argument("expected a v1 control object");
+            op = request.at("op").get<std::string>();
+            command(op, request);
+        } catch (const json::exception&) {
+            reject(op, "wrong type or missing control field");
+        } catch (const std::invalid_argument& error) {
+            reject(op, error.what());
+        }
+    }
+
+    void command(std::string_view op, const json& request) {
+        if (op == "load_bundle") {
+            if (bundle_) { reject(op, "bundle already loaded"); return; }
+            const auto voice = c_string(request.at("reference_audio_path").get<std::string>());
+            const bool scoped = request.contains("model_directory_bookmark");
+            if (scoped != request.contains("model_filename") || scoped == request.contains("model_path")) {
+                throw std::invalid_argument("supply either model_directory_bookmark and model_filename, or model_path");
+            }
+            std::unique_ptr<ModelDirectoryAccess> access;
+            std::string model;
+            if (scoped) {
+                access = std::make_unique<ModelDirectoryAccess>(request.at("model_directory_bookmark").get<std::string>());
+                model = access->model_path(c_string(request.at("model_filename").get<std::string>()));
+            } else {
+                model = c_string(request.at("model_path").get<std::string>());
+            }
+            auto options = od_default_bundle_options();
+            options.model_path = model.c_str();
+            options.reference_audio_path = voice.c_str();
+            options.n_ctx = field_int(request, "n_ctx", options.n_ctx);
+            options.n_gpu_layers = field_int(request, "n_gpu_layers", options.n_gpu_layers);
+            options.n_threads = field_int(request, "n_threads", options.n_threads);
+            const auto device = c_string(request.value("token2wav_device", std::string(options.token2wav_device)));
+            options.token2wav_device = device.c_str();
+            frames_.event("bundle_loading", {{"stage", "mapping"}});
+            const auto result = od_bundle_open(&options, &bundle_);
+            if (result != OD_OK) { checked(op, result); return; }
+            model_access_ = std::move(access);
+            json fields = json::object();
+#ifdef __APPLE__
+            task_vm_info_data_t info{};
+            mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+            if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+                fields["footprint_bytes"] = info.phys_footprint;
+            }
+#endif
+            frames_.event("bundle_ready", std::move(fields));
+        } else if (op == "unload_bundle" || op == "shutdown") {
+            if (session_) { reject(op, "close the active session first"); return; }
+            if (bundle_) {
+                const auto result = od_bundle_destroy(bundle_);
+                if (result != OD_OK) { checked(op, result); return; }
+                bundle_ = nullptr;
+                model_access_.reset();
+            }
+            frames_.event(op == "shutdown" ? "bye" : "bundle_unloaded");
+            running_ = op != "shutdown";
+        } else if (op == "create_session") {
+            if (!bundle_ || session_) { reject(op, "requires a loaded, idle bundle"); return; }
+            if (generation_ == std::numeric_limits<uint64_t>::max()) throw std::runtime_error("session generations exhausted");
+            const auto id = c_string(request.at("session_id").get<std::string>());
+            const auto prompt = c_string(request.value("system_prompt", std::string{}));
+            auto options = od_default_session_options();
+            options.session_id = id.c_str();
+            if (request.contains("system_prompt")) options.system_prompt = prompt.c_str();
+            options.startup_listen = field_int(request, "startup_listen", options.startup_listen);
+            options.kv_high_water = field_int(request, "kv_high_water", options.kv_high_water);
+            options.kv_low_water = field_int(request, "kv_low_water", options.kv_low_water);
+            options.overlap_encode = request.value("overlap_encode", options.overlap_encode != 0);
+            const auto result = od_session_create(bundle_, &options, &session_);
+            if (result != OD_OK) { checked(op, result); return; }
+            ++generation_;
+            checked(op, od_session_command(session_, OD_START));
+        } else {
+            const auto generation = request.find("generation");
+            if (!session_ || generation == request.end() || !generation->is_number_unsigned() ||
+                generation->get<uint64_t>() != generation_) { reject(op, "stale session generation"); return; }
+            for (const auto& [name, action] : commands_) {
+                if (op == name) { checked(op, od_session_command(session_, action)); return; }
+            }
+            if (op == "update_runtime_params" && request.contains("listen_prob_scale") && request["listen_prob_scale"].is_number()) {
+                const auto scale = request["listen_prob_scale"].get<float>();
+                const auto result = od_session_set_listen_prob_scale(session_, scale);
+                if (result == OD_OK) frames_.event("runtime_params", {{"generation", generation_}, {"listen_prob_scale", scale}});
+                else checked(op, result);
+                return;
+            }
+            reject(op, "unknown or malformed control operation");
+        }
+    }
+
+    bool deliver() {
+        if (!session_) return false;
+        od_event event;
+        const auto result = od_session_poll(session_, &event);
+        if (result == OD_AGAIN) return false;
+        if (result != OD_OK) {
+            checked("poll", result);
+            throw std::runtime_error("Helper controller failed");
+        }
+        if (event.kind == OD_AUDIO_PCM) { frames_.pcm(generation_, event); return true; }
+
+        json fields{{"generation", generation_}, {"session_id", event.session_id}, {"epoch", event.epoch}};
+        std::string_view name;
+        if (event.has_kv) {
+            fields["kv"] = {{"kv_used", event.kv.used}, {"kv_capacity", event.kv.capacity},
+                {"kv_system_preserved", event.kv.system_preserved}, {"dropped_turns", event.kv.dropped_turns},
+                {"dropped_units", event.kv.dropped_units}};
+        }
+        switch (event.kind) {
+            case OD_SESSION_READY: name = "session_ready"; break;
+            case OD_INPUT_CREDIT:
+                name = "input_credit"; fields["next_unit_seq"] = event.unit_seq; fields["prefetch"] = event.prefetch != 0; break;
+            case OD_INPUT_IDLE:
+                name = "input_idle"; fields["next_unit_seq"] = event.unit_seq; break;
+            case OD_STAGE:
+                name = "stage"; fields["unit_seq"] = event.unit_seq; fields["stage"] = stages_.at(event.stage); break;
+            case OD_DECISION:
+                name = "decision"; fields["unit_seq"] = event.unit_seq; fields["decision"] = decisions_.at(event.decision);
+                fields["text"] = std::string_view(event.text, event.text_size); break;
+            case OD_INTERRUPTED: name = "interrupted"; break;
+            case OD_FORCE_LISTEN_CHANGED:
+                name = "force_listen"; fields["enabled"] = event.force_listen != 0; break;
+            case OD_SUSPENDED: name = "suspended"; break;
+            case OD_RESUMED: name = "resumed"; break;
+            case OD_CLOSED:
+                name = "closed"; fields["admitted"] = event.admitted; fields["committed"] = event.committed;
+                fields["aborted"] = event.aborted != 0; break;
+            case OD_FAULTED:
+                name = "faulted"; fields["life"] = event.fault == OD_QUARANTINED ? "quarantined" : "failed";
+                fields["reason"] = std::string_view(event.text, event.text_size); break;
+            case OD_AUDIO_PCM: throw std::logic_error("unexpected audio event");
+        }
+        if (event.kind == OD_CLOSED || (event.kind == OD_FAULTED && event.fault != OD_QUARANTINED)) {
+            if (od_session_destroy(session_) != OD_OK) throw std::runtime_error("terminated session cannot be released");
+            session_ = nullptr;
+        }
+        frames_.event(name, std::move(fields));
+        if (event.kind == OD_FAULTED && event.fault == OD_QUARANTINED) std::_Exit(EXIT_FAILURE);
+        return true;
+    }
+
+    static constexpr std::array commands_{
+        std::pair{"interrupt", OD_INTERRUPT}, std::pair{"suspend", OD_SUSPEND}, std::pair{"resume", OD_RESUME},
+        std::pair{"force_listen_on", OD_FORCE_LISTEN_ON}, std::pair{"force_listen_off", OD_FORCE_LISTEN_OFF},
+        std::pair{"finish", OD_FINISH}, std::pair{"abort", OD_ABORT},
+    };
+    static constexpr std::array stages_{"encode", "llm", "tts", "t2w"};
+    static constexpr std::array decisions_{"listen", "speak", "listen_with_tail"};
+    Frames frames_;
+    std::unique_ptr<ModelDirectoryAccess> model_access_;
+    od_bundle* bundle_ = nullptr;
+    od_session* session_ = nullptr;
+    uint64_t generation_ = 0;
+    bool running_ = true;
+};
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--help") {
+        std::cout << "Usage: omni-duplex-helper --stdio\n"
+                     "Serve the binary memory protocol on stdin/stdout; diagnostics go to stderr.\n"
+                     "See docs/helper-protocol.md for frame layout and commands.\n";
+        return EXIT_SUCCESS;
+    }
+    if (argc != 2 || std::string_view(argv[1]) != "--stdio") {
+        std::cerr << "omni-duplex-helper: expected --stdio (see --help)\n";
+        return EXIT_FAILURE;
+    }
+    std::signal(SIGPIPE, SIG_IGN);
+    try { Helper().run(); }
+    catch (const std::exception& error) {
+        std::cerr << "omni-duplex-helper: " << error.what() << '\n';
+        std::_Exit(EXIT_FAILURE);
+    }
+    return EXIT_SUCCESS;
+}

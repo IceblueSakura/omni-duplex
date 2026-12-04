@@ -265,6 +265,12 @@ std::optional<KvTelemetry> DuplexSession::maintain_kv() {
         (!sliding_window_enforce(ctx) || ctx->n_past > window.low_water_tokens)) {
         throw std::runtime_error("LLM KV slide did not reach its low watermark");
     }
+    return kv_status();
+}
+
+std::optional<KvTelemetry> DuplexSession::kv_status() const {
+    auto* ctx = impl_->context();
+    if (ctx->sliding_window_config.mode != staged_window_mode) return std::nullopt;
     const auto memory = llama_get_memory(ctx->ctx_llama);
     const auto used = llama_memory_seq_pos_max(memory, 0) + 1;
     int accounted = ctx->system_preserve_length;

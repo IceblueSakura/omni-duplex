@@ -1,0 +1,115 @@
+#ifndef OMNI_DUPLEX_H
+#define OMNI_DUPLEX_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define OD_PCM_INPUT_FRAMES 16000
+#define OD_PCM_INPUT_HZ 16000
+#define OD_PCM_OUTPUT_HZ 24000
+#define OD_FORCE_LISTEN 1u
+
+typedef struct od_bundle od_bundle;
+typedef struct od_session od_session;
+
+typedef enum od_status {
+    OD_OK, OD_AGAIN, OD_INVALID_ARGUMENT, OD_BLOCKED, OD_WRONG_THREAD, OD_ERROR, OD_QUARANTINED
+} od_status;
+
+typedef struct od_bundle_options {
+    size_t struct_size;
+    /* Absolute LLM and reference WAV paths; other GGUFs in the standard layout. */
+    const char* model_path;
+    const char* reference_audio_path;
+    int32_t n_ctx;
+    int32_t n_gpu_layers;
+    int32_t n_threads;
+    /* Token2Mel device. The locked macOS backend defaults its vocoder to CPU. */
+    const char* token2wav_device;
+} od_bundle_options;
+
+typedef struct od_session_options {
+    size_t struct_size;
+    const char* session_id;    /* nonempty, at most 64 bytes */
+    const char* system_prompt; /* NULL selects the default */
+    int32_t startup_listen;
+    int32_t kv_high_water;     /* both zero selects automatic watermarks */
+    int32_t kv_low_water;
+    int32_t overlap_encode;    /* 0 or 1 (default); at most one prefetched input */
+} od_session_options;
+
+typedef enum od_command {
+    OD_START, OD_INTERRUPT, OD_SUSPEND, OD_RESUME, OD_FORCE_LISTEN_ON, OD_FORCE_LISTEN_OFF,
+    OD_FINISH, OD_ABORT
+} od_command;
+
+typedef enum od_event_kind {
+    OD_SESSION_READY, OD_INPUT_CREDIT, OD_STAGE, OD_DECISION, OD_AUDIO_PCM,
+    OD_INTERRUPTED, OD_SUSPENDED, OD_RESUMED, OD_CLOSED, OD_FAULTED, OD_INPUT_IDLE, OD_FORCE_LISTEN_CHANGED
+} od_event_kind;
+
+typedef enum od_stage { OD_ENCODE, OD_LLM, OD_TTS, OD_TOKEN2WAV } od_stage;
+typedef enum od_decision { OD_LISTEN, OD_SPEAK, OD_LISTEN_WITH_TAIL } od_decision;
+
+typedef struct od_kv_telemetry {
+    int32_t used, capacity, system_preserved, dropped_turns, dropped_units;
+} od_kv_telemetry;
+
+typedef struct od_event {
+    od_event_kind kind;
+    const char* session_id;
+    uint64_t unit_seq;        /* input/credit/stage; an EOF tail has its own output-only ID */
+    uint64_t epoch;
+    int32_t prefetch;         /* OD_INPUT_CREDIT while the prior CPU vocoder runs */
+    od_stage stage;           /* OD_STAGE */
+    od_decision decision;     /* OD_DECISION */
+    const char* text;         /* OD_DECISION or OD_FAULTED; read text_size bytes */
+    size_t text_size;
+    const int16_t* pcm;       /* OD_AUDIO_PCM, owned by the session, not an inference buffer */
+    size_t frames;
+    int32_t final;
+    int32_t has_kv;
+    od_kv_telemetry kv;
+    uint64_t admitted, committed; /* OD_CLOSED */
+    int32_t aborted;             /* OD_CLOSED after an explicit abort */
+    int32_t force_listen;        /* OD_FORCE_LISTEN_CHANGED */
+    od_status fault;              /* OD_FAULTED: OD_ERROR or OD_QUARANTINED */
+} od_event;
+
+od_bundle_options od_default_bundle_options(void);
+od_session_options od_default_session_options(void);
+
+/* All handle operations belong to the creating thread. Bundle open and session
+ * create perform synchronous preparation; commands and poll never wait for a
+ * running inference job. Only one live session may lease a bundle. */
+od_status od_bundle_open(const od_bundle_options*, od_bundle** out);
+od_status od_bundle_destroy(od_bundle*);
+od_status od_session_create(od_bundle*, const od_session_options*, od_session** out);
+od_status od_session_command(od_session*, od_command);
+od_status od_session_set_listen_prob_scale(od_session*, float scale);
+
+/* Copy exactly one mono PCM16 input from the most recently issued credit. Both
+ * seq and epoch must match. A disturbance revokes unused credits. */
+od_status od_session_push(od_session*, uint64_t seq, uint64_t epoch,
+                          const int16_t* pcm, size_t frames, uint32_t flags);
+
+/* Drive the controller and deliver one event, or OD_AGAIN if none is ready.
+ * Event pointers remain valid until the next successful poll or destroy. */
+od_status od_session_poll(od_session*, od_event* out);
+
+/* A started session must reach OD_CLOSED or safely fail before destruction.
+ * OD_QUARANTINED means unknown device work: retain handles and terminate the
+ * containing Helper process. Do not destroy or reuse the bundle. */
+od_status od_session_destroy(od_session*);
+
+/* Optional diagnostic, borrowed until the next failing call on this thread. */
+const char* od_last_error(void);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
