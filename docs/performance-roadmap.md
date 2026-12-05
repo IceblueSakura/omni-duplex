@@ -1,6 +1,6 @@
 # 性能与内存优化清单（第二阶段）
 
-> **阶段策略声明**：本清单在完成阶段审阅与 App 实景接入（`F0-1`）后，按真实使用中暴露的首要延迟/内存痛点按需拉动。当前引擎侧 `F0-2`、`F0-3`、`F1-1a` 与 `F1-1b` 运行时均已就位，并内置了 `OD_UNIT_METRICS`（含 `vision_frame`）、`closed.summary_metrics` 与动态 `footprint_bytes` 观测能力，可直接支撑后续基于真实 App 数据的精准剖析与 A/B 回归。
+> **阶段策略声明（2026-12-05 收敛）**：本仓已**停止独立并行性能调优**。以下优化项仅在 [`../minicpm-macos`](../../minicpm-macos/README.md) 完成 `F0-1` 实机接入并投入 **16 GiB+ MacBook / 32 GiB M5 基准**日常使用后，由 App 真实体感与 `⌘I` / `⌥⌘P` 性能面板观测到的首要痛点按需拉动。当前引擎侧 `F0-2`、`F0-3`、`F1-1a` 与 `F1-1b`（`1a2346e`）均已就位，并内置了 7 阶段 `OD_UNIT_METRICS`（含 `vision_frame`）、`closed.summary_metrics` 与动态 `footprint_bytes` 观测能力，可直接支撑后续真实桌面数据剖析与 A/B 回归。
 
 ---
 

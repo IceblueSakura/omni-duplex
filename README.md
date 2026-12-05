@@ -36,7 +36,7 @@ flowchart LR
 
 | 文档 | 内容说明 |
 |---|---|
-| [需求与会话契约](docs/requirements-and-duplex-session.md) | Omni Duplex × MiniCPM Apps 冻结需求基线、脱离旧架构验收线、`ModelBundle`/`DuplexSession` 契约与 M1–M3 验收门 |
+| [需求与会话契约](docs/requirements-and-duplex-session.md) | `omni-duplex` × `minicpm-macos` × `minicpm-design` 2026-12-05 收敛基线、三层解耦演进、M1 验收门与 App 反馈闭环 |
 | [架构总览](docs/architecture.md) | 为什么需要显式控制内核、四个典型并发竞态问题、七大核心标识分工与单线程原子提交模型 |
 | [三方协议对齐](docs/protocol-alignment.md) | C++20 内核、三份 TLA+ 规约与 `llama.cpp-omni`（`7bee433`）在流式边界、打断、资源回收和 KV 重放上的逐项对齐 |
 | [后端接入契约](docs/backend-contract.md) | `BackendPort` 实现要求、任务身份校验、提交/完成语义、故障上报顺序、数据所有权与隔离态边界 |
@@ -191,11 +191,15 @@ target_link_libraries(your_target PRIVATE omni::runtime)
 
 ## 当前状态与后续路线
 
-- **已就绪**：
+> **策略切换（2026-12-05）**：本仓预集成里程碑（`F0-2`、`F0-3`、`F1-1a`、`F1-1b`）已全部落地并完成实机复验（`1a2346e`），**`omni-duplex` 已停止独立并行开发**，后续能力补齐与性能优化改为由独立产品仓 [`../minicpm-macos`](../minicpm-macos/README.md) 接入后的真实桌面体验反馈按需拉动。
+
+- **已就绪（预集成基线 `1a2346e`）**：
   - 单会话控制状态机（含有限验证模式与生产滚动账本）、`ManualBackend` 测试替身、C++ → TLA+ 严格重放（11 场景全绿）；
-  - **M1 引擎解耦与沙盒进程架构**：独立编译的 `libomni_duplex`（[include/omni/duplex.h](include/omni/duplex.h)）、纯内存 `ModelBundle` + `DuplexSession`、turn 级滑窗 KV、真实 `Suspend / Resume`、per-unit `force_listen`、`overlap_encode`，以及 macOS 常驻沙盒 Helper（[omni-duplex-helper](macos/Helper/main.cpp) + [ResidentHelperHost](macos/SessionHost/Sources/OmniSessionHost/ResidentHelperHost.swift)）；
-  - **Apple Silicon 性能优化已合入主线**：APM KV 快照 + LLM system 前缀缓存（同一 Helper 第二轮会话约 4–5 ms 就绪）、Token2Mel 常驻图与缓存共享、LLM 融合预填充与延迟写 KV、TTS `Accelerate` `cblas_sgemv`、CPU HiFi-GAN BLAS/AMX 调度器及 Metal Token2Mel 运行时 FP16 权重转换，610 单元长会话已实测跟上 1s 实时节拍。
-- **下一步推进**（完整规范与验收门见 [需求与会话契约](docs/requirements-and-duplex-session.md)）：
-  1. **M1 收尾（C ABI 完备与 App 音频宿主联调）**：在 [duplex.h](include/omni/duplex.h) 与 Helper 协议补齐结构化 `UnitMetrics`（五阶段耗时 + RTF）及 `SessionConfig` 调参项（`max_new_speak_tokens_per_chunk`、`llm_temperature`、`tts_temperature`），与 `minicpm-design` macOS `AVAudioEngine + VoiceProcessingIO` 音频宿主完成 6 大 M1 验收门端到端联调。
-  2. **M1.5 / M2（首音优化与多模态扩展）**：推进流式条件切片提前启动 TTS 压低首音延迟；按“随话附一帧 → 1 fps 摄像头 / 屏幕共享”接入视觉与四档热降载；落地 [KvInterleave.tla](formal/specs/KvInterleave.tla) 未听输出 KV 回滚，并启动分拆后的 iOS 进程内真机验证。
-  3. **M3（单工图文扩展与多后端合流）**：在同权重底座扩展 `TurnBasedSession`，重开传统文字/单图问答，并合流可替换计算后端（Metal / Core AI / LES）。
+  - **M1 引擎解耦与沙盒进程架构**：独立编译 `libomni_duplex`（[include/omni/duplex.h](include/omni/duplex.h)）、纯内存 `ModelBundle` + `DuplexSession`、turn 级滑窗 KV、真实 `Suspend / Resume`、per-unit `force_listen`、`overlap_encode`、macOS 常驻沙盒 Helper（[omni-duplex-helper](macos/Helper/main.cpp)）与强类型 [`ResidentHelperHost`](macos/SessionHost/Sources/OmniSessionHost/ResidentHelperHost.swift) / [`ResidentHelperProtocol`](macos/SessionHost/Sources/OmniSessionHost/ResidentHelperProtocol.swift)；
+  - **`F0-2` 因果 KV 回滚**：`ack_playback` 上行播放前沿确认 + [KvInterleave.tla](formal/specs/KvInterleave.tla) 因果裁剪/重放（18 项 TLA+ 模型/变异校验 + 轨迹重放全绿）；
+  - **`F0-3` 真实遥测闭环**：逐单元 7 阶段 `UnitMetrics`（含 `vision_frame`）、`closed.summary_metrics`、动态 `footprint_bytes`、`get_status` 与 6 阶段 `bundle_loading`；
+  - **`F1-1a` + `F1-1b` 视觉与压力控制**：内存级 JPEG/PNG 推流（Helper `kind=2`）、安全屏障保护的 VPM 按需加载（`~244–278 ms`）/卸载（`~3.8–4.9 ms` 回收 `~1.05–1.08 GiB`）、`VisionPolicy`（发声期自动降频 + 闲置自动卸载）与 4 档热/电量压力阶梯（[`SystemPressureMonitor`](macos/SessionHost/Sources/OmniSessionHost/SystemPressureMonitor.swift) + `L1VisionIndicator`）；
+  - **Apple Silicon 性能优化已合入主线**：APM KV 快照 + LLM system 前缀缓存（Helper 二次会话 `~4.6–5.2 ms` 就绪）、Token2Mel Metal FP16 常驻图与共享 `prompt_cache.gguf`、LLM 融合 prefill 与延迟写 KV、TTS `Accelerate` `cblas_sgemv`、CPU HiFi-GAN BLAS/AMX 调度器，610 单元 10 分钟长会话实测跟上 `1s` 实时节拍（`~3.57–3.66 GiB` 纯音频 / `~4.88 GiB` 含视觉）。
+- **下一步推进（App 接入与反馈驱动，停止闭门堆功能）**：
+  1. **`F0-1`：`../minicpm-macos` 实机接入闭环**：将 `minicpm-macos` 的 `vendor/omni-duplex` 子模块从 `30ef7e4` 推进至 `1a2346e`，在 `App/MiniCPM/Adapter/OmniDuplexAdapter.swift` 与 `Packages/MiniCPMMacMedia`（`AVAudioEngine + VoiceProcessingIO` AEC、CoreAudio `L3` 路由监听、普通双轨录播 `I9`、临时对话物理旁路 `I5`、后续 `ScreenCaptureKit`/相机）跑通 M1 门 1–6，并把真实性能/内存面板（`⌘I` / `⌥⌘P`）作为日常诊断入口。
+  2. **按真实 App 反馈拉动其余项（`F1-2`–`F2-3` 与 `P0–P2`）**：`minicpm-macos` 面向 16 GiB+（32 GiB M5 基准）定位多模型按需分工个人助手（`MiniCPM5` / `MiniCPM-V` / `MiniCPM-o`），所有需求均先登记在 [`../minicpm-macos/docs/integration-and-roadmap.md`](../minicpm-macos/docs/integration-and-roadmap.md) 的需求反馈台账，再按真实阻塞与优先级定向调整 `omni-duplex`（详见 [需求与会话契约](docs/requirements-and-duplex-session.md)、[Omni 全功能补齐清单](docs/feature-roadmap.md) 与 [性能与内存优化清单](docs/performance-roadmap.md)）。
