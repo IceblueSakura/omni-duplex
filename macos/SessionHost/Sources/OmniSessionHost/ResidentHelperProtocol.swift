@@ -466,7 +466,7 @@ extension ResidentHelperHost {
         modelDirectory: ModelDirectoryBookmark,
         modelFilename: String,
         referenceAudio: URL,
-        options: BundleLoadOptions
+        options: BundleLoadOptions = BundleLoadOptions()
     ) throws {
         guard referenceAudio.isFileURL else { throw Failure.invalidState }
         var fields: [String: Any] = [

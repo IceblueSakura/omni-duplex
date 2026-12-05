@@ -221,6 +221,8 @@ public:
     // The constructing thread is the sole state owner. Read APIs throw
     // std::logic_error on another thread; apply returns WrongThread without
     // reading the mutable state. Completion callbacks must post to this owner.
+    [[nodiscard]] const State& state() const;
+    [[nodiscard]] bool can_apply(const Event& event) const;
     [[nodiscard]] Snapshot snapshot() const;
     [[nodiscard]] std::vector<Event> enabled_events() const;
     [[nodiscard]] ValidationResult validate() const;
@@ -239,6 +241,7 @@ private:
     RuntimeId runtime_id_;
     std::thread::id owner_thread_;
     Snapshot current_;
+    Snapshot scratch_;
 };
 
 } // namespace omni

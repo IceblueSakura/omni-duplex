@@ -278,6 +278,11 @@ od_status od_session_push_unit(od_session*, uint64_t seq, uint64_t epoch, const 
  * Event pointers remain valid until the next successful poll or destroy. */
 od_status od_session_poll(od_session*, od_event* out);
 
+/* Register a borrowed non-blocking pipe write fd to wake the owner's poll loop
+ * when background worker work finishes or CPU vocoder prefetch starts. Passing
+ * -1 disables wakeups. The session never closes the fd. */
+od_status od_session_set_wake_fd(od_session*, int fd);
+
 /* A started session must reach OD_CLOSED or safely fail before destruction.
  * OD_QUARANTINED means unknown device work: retain handles and terminate the
  * containing Helper process. Do not destroy or reuse the bundle. */

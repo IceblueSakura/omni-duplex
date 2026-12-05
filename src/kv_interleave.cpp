@@ -129,7 +129,9 @@ bool KvInterleave::prune_kv() {
 }
 
 std::vector<KvInterleave::Piece> KvInterleave::expected_kv() const {
-    std::vector<Piece> result{{0, 1}};
+    std::vector<Piece> result;
+    result.reserve(1 + ledger.size());
+    result.push_back({0, 1});
     for (auto id : ledger) {
         const auto& e = event(id);
         if (e.applied && !e.forgotten) result.push_back({id, e.extent});
@@ -170,6 +172,7 @@ bool KvInterleave::complete_scenario() {
 
 KvInterleave::Snapshot KvInterleave::snapshot() const {
     Snapshot state{ledger, accepted_inputs, {}, {}, {}, {}, job_event, interrupts};
+    state.applied.reserve(events.size());
     for (Id id = 1; id <= events.size(); ++id) {
         const auto& e = event(id);
         if (e.acknowledged()) state.acknowledged_outputs.push_back(id);

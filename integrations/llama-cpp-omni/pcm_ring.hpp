@@ -24,7 +24,8 @@ public:
 
     bool push(std::span<const Sample> pcm) noexcept {
         const auto write = write_.load(std::memory_order_relaxed);
-        if (pcm.size() > free()) return false;
+        const auto free_space = data_.size() - (write - read_.load(std::memory_order_acquire));
+        if (pcm.size() > free_space) return false;
         const auto index = write % data_.size();
         const auto head = std::min(pcm.size(), data_.size() - index);
         std::copy_n(pcm.data(), head, data_.data() + index);
@@ -56,9 +57,9 @@ public:
 private:
     static_assert(std::atomic<std::size_t>::is_always_lock_free);
     std::vector<Sample> data_;
-    std::atomic<std::size_t> read_{};
-    std::atomic<std::size_t> write_{};
-    std::atomic<std::size_t> cut_{};
+    alignas(128) std::atomic<std::size_t> read_{};
+    alignas(128) std::atomic<std::size_t> write_{};
+    alignas(128) std::atomic<std::size_t> cut_{};
 };
 
 } // namespace omni::staged

@@ -2,10 +2,16 @@
 // after token2wav-impl.h, ggml/gguf headers, and LOG_ERROR are defined.
 #include "vocoder_start.hpp"
 
+#include <sys/stat.h>
+
 #include <cstdlib>
 #include <cstring>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 
 namespace {
 
@@ -56,6 +62,10 @@ bool omni_load_gguf_tensors(
         ggml_tensor* data_tensor = convert_fp16
             ? (++n_fp16, ggml_new_tensor(ctx_data, GGML_TYPE_F16, ndims, meta_tensor->ne))
             : ggml_dup_tensor(ctx_data, meta_tensor);
+        if (!data_tensor) {
+            LOG_ERROR("%s: failed to create tensor: %s\n", tag, name);
+            return false;
+        }
         ggml_set_name(data_tensor, name);
         tensors_out.emplace(std::string(name), data_tensor);
         to_load.push_back(data_tensor);
@@ -78,7 +88,6 @@ bool omni_load_gguf_tensors(
     std::vector<uint8_t> staging;
     std::vector<ggml_fp16_t> staging_f16;
     for (ggml_tensor* t : to_load) {
-        if (!t || t->name[0] == '\0') continue;
         const auto it = offsets.find(std::string(t->name));
         if (it == offsets.end()) {
             LOG_ERROR("%s: missing offset for tensor: %s\n", tag, t->name);
@@ -106,14 +115,18 @@ bool omni_load_gguf_tensors(
             const size_t nbytes = ggml_nbytes(t);
             if (is_host) {
                 fin.read(reinterpret_cast<char*>(t->data), static_cast<std::streamsize>(nbytes));
+                if (!fin) {
+                    LOG_ERROR("%s: read failed for tensor: %s\n", tag, t->name);
+                    return false;
+                }
             } else {
                 staging.resize(nbytes);
                 fin.read(reinterpret_cast<char*>(staging.data()), static_cast<std::streamsize>(nbytes));
+                if (!fin) {
+                    LOG_ERROR("%s: read failed for tensor: %s\n", tag, t->name);
+                    return false;
+                }
                 ggml_backend_tensor_set(t, staging.data(), 0, nbytes);
-            }
-            if (!fin) {
-                LOG_ERROR("%s: read failed for tensor: %s\n", tag, t->name);
-                return false;
             }
         }
     }
@@ -220,6 +233,21 @@ bool omni_fm_build_fused_qkv(
 struct OmniVocCpuSched {
     ggml_backend_t backend_blas = nullptr;
     ggml_backend_sched_t sched = nullptr;
+    OmniVocCpuSched() = default;
+    OmniVocCpuSched(ggml_backend_t blas, ggml_backend_sched_t s) : backend_blas(blas), sched(s) {}
+    OmniVocCpuSched(const OmniVocCpuSched&) = delete;
+    OmniVocCpuSched& operator=(const OmniVocCpuSched&) = delete;
+    OmniVocCpuSched(OmniVocCpuSched&& other) noexcept
+        : backend_blas(std::exchange(other.backend_blas, nullptr)), sched(std::exchange(other.sched, nullptr)) {}
+    OmniVocCpuSched& operator=(OmniVocCpuSched&& other) noexcept {
+        if (this != &other) {
+            free();
+            backend_blas = std::exchange(other.backend_blas, nullptr);
+            sched = std::exchange(other.sched, nullptr);
+        }
+        return *this;
+    }
+    ~OmniVocCpuSched() { free(); }
     void free() {
         if (sched) { ggml_backend_sched_free(sched); sched = nullptr; }
         if (backend_blas) { ggml_backend_free(backend_blas); backend_blas = nullptr; }
@@ -257,8 +285,11 @@ void omni_voc_init_sched(const omni::vocoder::voc_hg2_model* self,
     ggml_backend_buffer_type_t bufts[2] = { ggml_backend_cpu_buffer_type(), ggml_backend_cpu_buffer_type() };
     ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, GGML_DEFAULT_GRAPH_SIZE * 4, false, false);
     if (sched) {
-        std::lock_guard<std::mutex> lock(g_voc_sched_mtx);
-        g_voc_scheds[self] = OmniVocCpuSched{ blas, sched };
+        OmniVocCpuSched entry(blas, sched);
+        {
+            std::lock_guard<std::mutex> lock(g_voc_sched_mtx);
+            std::swap(g_voc_scheds[self], entry);
+        }
         std::fprintf(stderr, "voc_hg2_model: CPU+BLAS(AMX) sched enabled (cpu_threads=%d)\n", cpu_threads);
     } else {
         ggml_backend_free(blas);
@@ -266,11 +297,14 @@ void omni_voc_init_sched(const omni::vocoder::voc_hg2_model* self,
 }
 
 void omni_voc_free_sched(const omni::vocoder::voc_hg2_model* self) {
-    std::lock_guard<std::mutex> lock(g_voc_sched_mtx);
-    auto it = g_voc_scheds.find(self);
-    if (it != g_voc_scheds.end()) {
-        it->second.free();
-        g_voc_scheds.erase(it);
+    OmniVocCpuSched removed;
+    {
+        std::lock_guard<std::mutex> lock(g_voc_sched_mtx);
+        auto it = g_voc_scheds.find(self);
+        if (it != g_voc_scheds.end()) {
+            removed = std::move(it->second);
+            g_voc_scheds.erase(it);
+        }
     }
 }
 
@@ -321,10 +355,13 @@ ggml_status omni_voc_compute_graph(const omni::vocoder::voc_hg2_model* model,
                                    ggml_backend_sched_t voc_sched) {
     auto* active = omni::staged::cpu_vocoder_active;
     if (active && !ggml_backend_is_cpu(model->backend)) active = nullptr;
-    if (active) active->store(true, std::memory_order_relaxed);
+    if (active) {
+        active->store(true, std::memory_order_release);
+        if (auto* wake = omni::staged::cpu_vocoder_wake) wake(omni::staged::cpu_vocoder_wake_ctx);
+    }
     const ggml_status st = use_sched ? ggml_backend_sched_graph_compute(voc_sched, gf)
                                      : ggml_backend_graph_compute(model->backend, gf);
-    if (active) active->store(false, std::memory_order_relaxed);
+    if (active) active->store(false, std::memory_order_release);
     return st;
 }
 
@@ -341,6 +378,8 @@ void omni_t2w_record_timings(double mel_ms, double voc_ms, bool ran_vocoder) {
 
 struct OmniCachedPromptCache {
     std::string path;
+    uint64_t size = 0;
+    int64_t mtime_ns = 0;
     omni::flow::flowStreamCacheHost cache_host;
     std::vector<float> spk_bc;
     int64_t B = 0;
@@ -348,8 +387,21 @@ struct OmniCachedPromptCache {
     float temperature = 1.0f;
 };
 
+constexpr size_t kT2mPromptCacheCapacity = 4;
 std::mutex g_t2m_prompt_cache_mtx;
-std::unordered_map<const omni::flow::Token2Mel*, std::shared_ptr<const OmniCachedPromptCache>> g_t2m_prompt_caches;
+std::unordered_map<const omni::flow::Token2Mel*, std::list<std::shared_ptr<const OmniCachedPromptCache>>> g_t2m_prompt_caches;
+
+bool omni_prompt_file_stamp(const std::string& path, uint64_t& size_out, int64_t& mtime_ns_out) {
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0) return false;
+    size_out = static_cast<uint64_t>(st.st_size);
+#if defined(__APPLE__)
+    mtime_ns_out = static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1000000000LL + st.st_mtimespec.tv_nsec;
+#else
+    mtime_ns_out = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL + st.st_mtim.tv_nsec;
+#endif
+    return true;
+}
 
 void omni_erase_t2m_prompt_cache(const omni::flow::Token2Mel* self) {
     std::lock_guard<std::mutex> lock(g_t2m_prompt_cache_mtx);
@@ -361,11 +413,20 @@ std::shared_ptr<const OmniCachedPromptCache> omni_t2m_get_or_load_prompt_cache(
         const omni::flow::Token2Mel* self,
         const std::string& path,
         LoaderFn&& loader) {
-    {
+    uint64_t file_size = 0;
+    int64_t mtime_ns = 0;
+    const bool stamped = omni_prompt_file_stamp(path, file_size, mtime_ns);
+    if (stamped) {
         std::lock_guard<std::mutex> lock(g_t2m_prompt_cache_mtx);
-        auto it = g_t2m_prompt_caches.find(self);
-        if (it != g_t2m_prompt_caches.end() && it->second && it->second->path == path) {
-            return it->second;
+        auto map_it = g_t2m_prompt_caches.find(self);
+        if (map_it != g_t2m_prompt_caches.end()) {
+            auto& lru = map_it->second;
+            for (auto it = lru.begin(); it != lru.end(); ++it) {
+                if ((*it)->path == path && (*it)->size == file_size && (*it)->mtime_ns == mtime_ns) {
+                    lru.splice(lru.begin(), lru, it);
+                    return *it;
+                }
+            }
         }
     }
     auto loaded = std::make_shared<OmniCachedPromptCache>();
@@ -378,10 +439,19 @@ std::shared_ptr<const OmniCachedPromptCache> omni_t2m_get_or_load_prompt_cache(
                   (long long) loaded->B);
         return nullptr;
     }
+    if (!stamped) omni_prompt_file_stamp(path, file_size, mtime_ns);
     loaded->path = path;
+    loaded->size = file_size;
+    loaded->mtime_ns = mtime_ns;
     {
         std::lock_guard<std::mutex> lock(g_t2m_prompt_cache_mtx);
-        g_t2m_prompt_caches[self] = loaded;
+        auto& lru = g_t2m_prompt_caches[self];
+        for (auto it = lru.begin(); it != lru.end();) {
+            if ((*it)->path == path) it = lru.erase(it);
+            else ++it;
+        }
+        lru.push_front(loaded);
+        while (lru.size() > kT2mPromptCacheCapacity) lru.pop_back();
     }
     return loaded;
 }

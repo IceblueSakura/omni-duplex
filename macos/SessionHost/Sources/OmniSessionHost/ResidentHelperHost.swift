@@ -4,7 +4,7 @@ import Foundation
 /// Owner of one resident, framed Helper. This does not own the audio device or
 /// decide App policy (routing, recording, pressure signal delivery, retry UX).
 @MainActor public final class ResidentHelperHost {
-    public struct Audio {
+    public struct Audio: Sendable {
         public let generation, unitSeq, epoch: UInt64
         public let final: Bool
         public let pcm16le: Data
@@ -15,7 +15,20 @@ import Foundation
         case reaped(status: Int32, clean: Bool, reason: String?)
         case unresponsive(reason: String)
     }
-    public enum Failure: Error { case busy, invalidState, invalidFrame, missingCredit, backpressure, pipe(Int32) }
+    public enum Failure: LocalizedError {
+        case busy, invalidState, invalidFrame, missingCredit, backpressure, pipe(Int32)
+
+        public var errorDescription: String? {
+            switch self {
+            case .busy: "The local assistant process is already running."
+            case .invalidState: "The requested operation is unavailable in the current session state."
+            case .invalidFrame: "Received malformed protocol data from the local assistant process."
+            case .missingCredit: "No input turn credit is currently available."
+            case .backpressure: "Input commands are arriving faster than the local assistant process can accept them."
+            case .pipe(let code): "Communication pipe error (\(code))."
+            }
+        }
+    }
 
     private enum Phase { case starting, idle, loading, unloading, creating, active, pausing, suspended, resuming, closing, stopping }
     private struct Credit { let sequence, epoch: UInt64 }
@@ -25,7 +38,11 @@ import Foundation
         let timeout: Double
         var phase = Phase.starting, loaded = false, eof = false, bye = false
         var generation: UInt64?, epoch: UInt64 = 0, credit: Credit?
-        var writes = 0, deadline: Task<Void, Never>?, forced: String?, exit: Int32?
+        var writes = 0
+        var deadlineTask: Task<Void, Never>?
+        var watchdogDeadline: ContinuousClock.Instant?
+        var watchdogReason: String?
+        var forced: String?, exit: Int32?
         init(_ timeout: Double) { self.timeout = timeout }
     }
 
@@ -57,13 +74,19 @@ import Foundation
         child = c
         arm(c, "startup_timeout")
         Task.detached { [weak self] in
+            let fd = reader.fileDescriptor
             do {
-                while let header = try Self.read(reader.fileDescriptor, count: 4, allowEOF: true) {
-                    let size = Int(header.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) })
-                    guard size > 0 && size <= 1024 * 1024,
-                          let frame = try Self.read(reader.fileDescriptor, count: size, allowEOF: false)
-                    else { throw Failure.invalidFrame }
-                    await self?.frame(id, frame)
+                while let frame = try Self.readFrame(fd) {
+                    switch frame {
+                    case .rawControl(let data):
+                        await self?.controlFrame(id, data)
+                    case .audio(let audio, let finalFlag):
+                        await self?.audioFrame(id, audio, finalFlag: finalFlag)
+                    case .malformedAudio:
+                        await self?.malformedFrame(id, reason: "invalid_audio_frame")
+                    case .malformedControl:
+                        await self?.malformedFrame(id, reason: "invalid_control_frame")
+                    }
                 }
                 await self?.endOfPipe(id, malformed: false)
             } catch { await self?.endOfPipe(id, malformed: true) }
@@ -78,14 +101,6 @@ import Foundation
             guard selectedDirectory.isFileURL else { throw Failure.invalidState }
             data = try selectedDirectory.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
         }
-    }
-
-    /// The caller owns the App's grant; the Helper owns its copy until bundle unload.
-    public func loadBundle(modelDirectory: ModelDirectoryBookmark, modelFilename: String, referenceAudio: URL) throws {
-        guard referenceAudio.isFileURL else { throw Failure.invalidState }
-        try send("load_bundle", fields: ["model_directory_bookmark": modelDirectory.data.base64EncodedString(),
-                                        "model_filename": modelFilename,
-                                        "reference_audio_path": referenceAudio.path])
     }
 
     /// Select the voice for the next session. Wait for voiceDetail (or rejected) to confirm it.
@@ -129,7 +144,10 @@ import Foundation
         }
         let payload = try JSONSerialization.data(withJSONObject: body)
         guard payload.count <= 65536 else { throw Failure.invalidFrame }
-        enqueue(c, type: 1, payload: payload)
+        var frame = Data(capacity: 5 + payload.count)
+        frame.append(contentsOf: repeatElement(0, count: 5))
+        frame.append(payload)
+        enqueueFramed(c, type: 1, frame: &frame)
         guard let next else { return } // Non-lifecycle controls leave phase, credit and deadline alone.
         c.phase = next
         switch next {
@@ -147,14 +165,15 @@ import Foundation
         let c = try writable()
         guard pcm16le.count == 32000, (imageBytes?.count ?? 0) <= 4 * 1024 * 1024 else { throw Failure.invalidFrame }
         guard c.phase == .active, let generation = c.generation, let credit = c.credit else { throw Failure.missingCredit }
-        var data = Data()
-        Self.append(generation, to: &data)
-        Self.append(credit.sequence, to: &data)
-        Self.append(credit.epoch, to: &data)
-        Self.append(UInt32(forceListen ? 1 : 0), to: &data)
-        data.append(pcm16le)
-        if let imageBytes { data.append(imageBytes) }
-        enqueue(c, type: 2, payload: data)
+        var frame = Data(capacity: 5 + 28 + pcm16le.count + (imageBytes?.count ?? 0))
+        frame.append(contentsOf: repeatElement(0, count: 5))
+        Self.append(generation, to: &frame)
+        Self.append(credit.sequence, to: &frame)
+        Self.append(credit.epoch, to: &frame)
+        Self.append(UInt32(forceListen ? 1 : 0), to: &frame)
+        frame.append(pcm16le)
+        if let imageBytes { frame.append(imageBytes) }
+        enqueueFramed(c, type: 2, frame: &frame)
         c.credit = nil
         arm(c, "operation_timeout")
     }
@@ -180,19 +199,20 @@ import Foundation
               textSize <= Self.maxTextBytes, !text.contains(0),
               pcmSize + imageSize + textSize > 0 else { throw Failure.invalidFrame }
         guard c.phase == .active, let generation = c.generation, let credit = c.credit else { throw Failure.missingCredit }
-        var data = Data(capacity: 44 + pcmSize + imageSize + textSize)
-        Self.append(generation, to: &data)
-        Self.append(credit.sequence, to: &data)
-        Self.append(credit.epoch, to: &data)
-        Self.append(UInt32(forceListen ? 1 : 0), to: &data)
-        Self.append(UInt32(maxSliceNums), to: &data)
-        Self.append(UInt32(pcmSize / 2), to: &data)
-        Self.append(UInt32(imageSize), to: &data)
-        Self.append(UInt32(textSize), to: &data)
-        if let pcm16le { data.append(pcm16le) }
-        if let imageBytes { data.append(imageBytes) }
-        data.append(contentsOf: text)
-        enqueue(c, type: 4, payload: data)
+        var frame = Data(capacity: 5 + 44 + pcmSize + imageSize + textSize)
+        frame.append(contentsOf: repeatElement(0, count: 5))
+        Self.append(generation, to: &frame)
+        Self.append(credit.sequence, to: &frame)
+        Self.append(credit.epoch, to: &frame)
+        Self.append(UInt32(forceListen ? 1 : 0), to: &frame)
+        Self.append(UInt32(maxSliceNums), to: &frame)
+        Self.append(UInt32(pcmSize / 2), to: &frame)
+        Self.append(UInt32(imageSize), to: &frame)
+        Self.append(UInt32(textSize), to: &frame)
+        if let pcm16le { frame.append(pcm16le) }
+        if let imageBytes { frame.append(imageBytes) }
+        frame.append(contentsOf: text)
+        enqueueFramed(c, type: 4, frame: &frame)
         c.credit = nil
         arm(c, "operation_timeout")
     }
@@ -206,11 +226,12 @@ import Foundation
         return c
     }
 
-    private func enqueue(_ c: Child, type: UInt8, payload: Data) {
-        var frame = Data()
-        Self.append(UInt32(1 + payload.count), to: &frame)
-        frame.append(type)
-        frame.append(payload)
+    private func enqueueFramed(_ c: Child, type: UInt8, frame: inout Data) {
+        let bodyCount = UInt32(frame.count - 4)
+        frame.withUnsafeMutableBytes { bytes in
+            bytes.storeBytes(of: bodyCount.littleEndian, as: UInt32.self)
+            bytes[4] = type
+        }
         let handle = c.input.fileHandleForWriting, id = c.id, bytes = frame
         c.writes += 1
         c.writer.async { [weak self] in
@@ -233,19 +254,43 @@ import Foundation
         }
     }
 
+    private func cancelDeadline(_ c: Child) {
+        c.watchdogDeadline = nil
+        c.watchdogReason = nil
+        c.deadlineTask?.cancel()
+        c.deadlineTask = nil
+    }
+
     private func arm(_ c: Child, _ reason: String, seconds: Double? = nil) {
-        c.deadline?.cancel()
-        c.deadline = Task { [weak self, weak c] in
-            guard let timeout = seconds ?? c?.timeout else { return }
-            do { try await Task.sleep(nanoseconds: UInt64(timeout * 1e9)) } catch { return }
-            guard let self, let c, self.child === c else { return }
-            if reason == "reap_timeout" {
-                self.receive(.unresponsive(reason: c.forced ?? reason)) // still owns the child
-            } else if reason == "pipe_timeout", c.exit != nil {
-                c.forced = c.forced ?? reason
+        let timeout = seconds ?? c.timeout
+        let target = ContinuousClock.now + .nanoseconds(Int64(timeout * 1_000_000_000))
+        // Reuse the existing watchdog sleep task whenever extending the deadline with the same task lifecycle.
+        if let currentTask = c.deadlineTask, !currentTask.isCancelled,
+           let currentDeadline = c.watchdogDeadline, target >= currentDeadline, seconds == nil {
+            c.watchdogDeadline = target
+            c.watchdogReason = reason
+            return
+        }
+        c.deadlineTask?.cancel()
+        c.watchdogDeadline = target
+        c.watchdogReason = reason
+        c.deadlineTask = Task { [weak self, weak c] in
+            while let c, let target = c.watchdogDeadline {
+                do { try await Task.sleep(until: target, tolerance: .milliseconds(25), clock: .continuous) }
+                catch { return }
+                guard let currentDeadline = c.watchdogDeadline else { return }
+                if ContinuousClock.now >= currentDeadline { break }
+            }
+            guard let self, let c, self.child === c, let activeReason = c.watchdogReason else { return }
+            c.watchdogDeadline = nil
+            c.watchdogReason = nil
+            if activeReason == "reap_timeout" {
+                self.receive(.unresponsive(reason: c.forced ?? activeReason)) // still owns the child
+            } else if activeReason == "pipe_timeout", c.exit != nil {
+                c.forced = c.forced ?? activeReason
                 c.eof = true
                 self.settle(c)
-            } else { self.force(c, reason) }
+            } else { self.force(c, activeReason) }
         }
     }
 
@@ -256,53 +301,48 @@ import Foundation
         arm(c, "reap_timeout", seconds: 1)
     }
 
-    private func frame(_ id: UUID, _ frame: Data) {
+    private func malformedFrame(_ id: UUID, reason: String) {
         guard let c = child, c.id == id, c.forced == nil else { return }
-        if frame[0] == 3 {
-            guard frame.count >= 31 && (frame.count - 29) % 2 == 0,
-                  let generation = c.generation else { force(c, "invalid_audio_frame"); return }
-            let meta = frame.withUnsafeBytes { bytes in
-                (UInt64(littleEndian: bytes.loadUnaligned(fromByteOffset: 1, as: UInt64.self)),
-                 UInt64(littleEndian: bytes.loadUnaligned(fromByteOffset: 9, as: UInt64.self)),
-                 UInt64(littleEndian: bytes.loadUnaligned(fromByteOffset: 17, as: UInt64.self)),
-                 UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: 25, as: UInt32.self)))
-            }
-            guard meta.0 == generation, meta.2 == c.epoch, meta.3 <= 1 else { force(c, "invalid_audio_identity"); return }
-            if c.phase != .pausing && c.phase != .suspended {
-                receive(.audio(Audio(generation: meta.0, unitSeq: meta.1, epoch: meta.2, final: meta.3 == 1,
-                                     pcm16le: Data(frame.dropFirst(29)))))
-            }
-            return
+        force(c, reason)
+    }
+
+    private func audioFrame(_ id: UUID, _ audio: Audio, finalFlag: UInt32) {
+        guard let c = child, c.id == id, c.forced == nil else { return }
+        guard let generation = c.generation, audio.generation == generation,
+              audio.epoch == c.epoch, finalFlag <= 1 else { force(c, "invalid_audio_identity"); return }
+        if c.phase != .pausing && c.phase != .suspended {
+            receive(.audio(audio))
         }
-        guard frame[0] == 1, frame.count <= 65537,
-              let event = (try? JSONSerialization.jsonObject(with: frame.dropFirst())) as? [String: Any],
+    }
+
+    private func controlFrame(_ id: UUID, _ payload: Data) {
+        guard let c = child, c.id == id, c.forced == nil else { return }
+        guard let event = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any],
               event["v"] as? Int == 1, let kind = event["event"] as? String
         else { force(c, "invalid_control_frame"); return }
         if let generation = c.generation, let observed = event["generation"] as? UInt64, generation != observed {
             force(c, "wrong_session_generation"); return
         }
         switch kind {
-        case "hello" where c.phase == .starting: c.phase = .idle; c.deadline?.cancel()
+        case "hello" where c.phase == .starting: c.phase = .idle; cancelDeadline(c)
         case "bundle_loading" where c.phase == .loading: break
-        case "bundle_ready" where c.phase == .loading: c.phase = .idle; c.loaded = true; c.deadline?.cancel()
-        case "bundle_unloaded" where c.phase == .unloading: c.phase = .idle; c.loaded = false; c.deadline?.cancel()
+        case "bundle_ready" where c.phase == .loading: c.phase = .idle; c.loaded = true; cancelDeadline(c)
+        case "bundle_unloaded" where c.phase == .unloading: c.phase = .idle; c.loaded = false; cancelDeadline(c)
         case "session_ready" where c.phase == .creating:
             guard let generation = event["generation"] as? UInt64, let epoch = event["epoch"] as? UInt64
             else { force(c, "invalid_session_ready"); return }
             c.phase = .active; c.generation = generation; c.epoch = epoch
         case "input_credit":
-            guard c.phase == .active else { return } // a credit sent before an in-transit suspend/finish
+            guard c.phase == .active else { return }
             guard let seq = event["next_unit_seq"] as? UInt64, let epoch = event["epoch"] as? UInt64,
                   epoch == c.epoch, c.credit == nil else { force(c, "invalid_credit"); return }
             c.credit = Credit(sequence: seq, epoch: epoch)
-            if event["prefetch"] as? Bool == false { c.deadline?.cancel() }
+            if event["prefetch"] as? Bool == false { cancelDeadline(c) }
         case "input_idle":
             if c.phase == .active, let credit = c.credit, event["next_unit_seq"] as? UInt64 == credit.sequence,
-               event["epoch"] as? UInt64 == credit.epoch { c.deadline?.cancel() }
+               event["epoch"] as? UInt64 == credit.epoch { cancelDeadline(c) }
         case "stage", "decision":
             if c.phase == .active {
-                // A prefetched credit is not idle. A serial credit is sent
-                // only after all speech for the current input has settled.
                 arm(c, "operation_timeout")
             }
         case "suspending", "interrupted":
@@ -313,23 +353,19 @@ import Foundation
                   event["generation"] as? UInt64 == generation, let epoch = event["epoch"] as? UInt64, epoch > c.epoch
             else { force(c, "invalid_suspended_state"); return }
             c.epoch = epoch; c.credit = nil
-            // Critical pressure can suspend without a host suspend command.
-            // A finish already sent while the Helper was draining still owns the watchdog.
-            if c.phase != .closing { c.phase = .suspended; c.deadline?.cancel() }
+            if c.phase != .closing { c.phase = .suspended; cancelDeadline(c) }
         case "resumed" where c.phase == .resuming:
             guard event["epoch"] as? UInt64 == c.epoch else { force(c, "invalid_resumed_epoch"); return }
             c.phase = .active
-        case "closed" where c.phase == .closing: c.phase = .idle; c.generation = nil; c.credit = nil; c.deadline?.cancel()
+        case "closed" where c.phase == .closing: c.phase = .idle; c.generation = nil; c.credit = nil; cancelDeadline(c)
         case "faulted":
             if event["life"] as? String == "quarantined" { force(c, "quarantined") }
-            else { c.phase = .idle; c.generation = nil; c.credit = nil; c.deadline?.cancel() }
+            else { c.phase = .idle; c.generation = nil; c.credit = nil; cancelDeadline(c) }
         case "rejected":
-            // A bundle control may be queued immediately before create/unload.
-            // Its rejection is not a rejection of the subsequent lifecycle command.
             if event["op"] as? String != "set_voice", [.loading, .unloading, .creating].contains(c.phase) {
-                c.phase = .idle; c.deadline?.cancel()
+                c.phase = .idle; cancelDeadline(c)
             }
-            if c.phase == .resuming && event["op"] as? String == "resume" { c.phase = .suspended; c.deadline?.cancel() }
+            if c.phase == .resuming && event["op"] as? String == "resume" { c.phase = .suspended; cancelDeadline(c) }
         case "runtime_params", "force_listen", "unit_metrics", "status", "playback_acked", "vision_state", "voice_state": break
         case "bye" where c.phase == .stopping: c.bye = true
         default: force(c, "unexpected_helper_event"); return
@@ -357,23 +393,92 @@ import Foundation
 
     private func settle(_ c: Child) {
         guard let status = c.exit, c.eof else { return }
-        c.deadline?.cancel()
+        cancelDeadline(c)
         let handle = c.input.fileHandleForWriting
         c.writer.async { try? handle.close() }
         child = nil
         receive(.reaped(status: status, clean: status == 0 && c.bye && c.forced == nil, reason: c.forced))
     }
 
-    private nonisolated static func read(_ fd: Int32, count: Int, allowEOF: Bool) throws -> Data? {
-        var data = Data(count: count), offset = 0
-        while offset < count {
-            let n = data.withUnsafeMutableBytes { bytes in Darwin.read(fd, bytes.baseAddress!.advanced(by: offset), count - offset) }
+    private enum RawFrame: Sendable {
+        case rawControl(Data)
+        case audio(Audio, finalFlag: UInt32)
+        case malformedAudio
+        case malformedControl
+    }
+
+    private nonisolated static func readFrame(_ fd: Int32) throws -> RawFrame? {
+        var sizeLE: UInt32 = 0
+        let hasHeader = try withUnsafeMutableBytes(of: &sizeLE) { buffer in
+            try readExact(fd, into: buffer, allowEOF: true)
+        }
+        guard hasHeader else { return nil }
+        let size = Int(UInt32(littleEndian: sizeLE))
+        guard size > 0 && size <= 1024 * 1024 else { throw Failure.invalidFrame }
+
+        var kind: UInt8 = 0
+        try withUnsafeMutableBytes(of: &kind) { buffer in
+            _ = try readExact(fd, into: buffer, allowEOF: false)
+        }
+        if kind == 3 {
+            let pcmSize = size - 29
+            guard size >= 31 && pcmSize % 2 == 0 else {
+                try drainExact(fd, count: size - 1)
+                return .malformedAudio
+            }
+            let meta = try withUnsafeTemporaryAllocation(byteCount: 28, alignment: 8) { buffer in
+                _ = try readExact(fd, into: buffer, allowEOF: false)
+                return (
+                    UInt64(littleEndian: buffer.loadUnaligned(fromByteOffset: 0, as: UInt64.self)),
+                    UInt64(littleEndian: buffer.loadUnaligned(fromByteOffset: 8, as: UInt64.self)),
+                    UInt64(littleEndian: buffer.loadUnaligned(fromByteOffset: 16, as: UInt64.self)),
+                    UInt32(littleEndian: buffer.loadUnaligned(fromByteOffset: 24, as: UInt32.self))
+                )
+            }
+            var pcm = Data(count: pcmSize)
+            try pcm.withUnsafeMutableBytes { buffer in
+                _ = try readExact(fd, into: buffer, allowEOF: false)
+            }
+            return .audio(
+                Audio(generation: meta.0, unitSeq: meta.1, epoch: meta.2, final: meta.3 == 1, pcm16le: pcm),
+                finalFlag: meta.3
+            )
+        }
+        guard kind == 1, size <= 65537 else {
+            try drainExact(fd, count: size - 1)
+            return .malformedControl
+        }
+        var payload = Data(count: size - 1)
+        if size > 1 {
+            try payload.withUnsafeMutableBytes { buffer in
+                _ = try readExact(fd, into: buffer, allowEOF: false)
+            }
+        }
+        return .rawControl(payload)
+    }
+
+    private nonisolated static func drainExact(_ fd: Int32, count: Int) throws {
+        guard count > 0 else { return }
+        try withUnsafeTemporaryAllocation(byteCount: min(count, 8192), alignment: 1) { scratch in
+            var remaining = count
+            while remaining > 0 {
+                let chunk = min(remaining, scratch.count)
+                _ = try readExact(fd, into: UnsafeMutableRawBufferPointer(start: scratch.baseAddress!, count: chunk), allowEOF: false)
+                remaining -= chunk
+            }
+        }
+    }
+
+    private nonisolated static func readExact(_ fd: Int32, into buffer: UnsafeMutableRawBufferPointer, allowEOF: Bool) throws -> Bool {
+        var offset = 0
+        while offset < buffer.count {
+            let n = Darwin.read(fd, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
             if n < 0 && errno == EINTR { continue }
-            if n == 0 && offset == 0 && allowEOF { return nil }
+            if n == 0 && offset == 0 && allowEOF { return false }
             if n <= 0 { throw Failure.invalidFrame }
             offset += n
         }
-        return data
+        return true
     }
 
     private static func append<T: FixedWidthInteger>(_ value: T, to data: inout Data) {

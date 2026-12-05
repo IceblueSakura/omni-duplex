@@ -1,10 +1,7 @@
 // Injected immediately before duplex_do_decode in the generated omni overlay.
 namespace {
 
-inline void sample_duplex_token_only(struct common_sampler* smpl,
-                                     struct omni_context* ctx_omni,
-                                     llama_token& token_id,
-                                     std::string& piece) {
+inline llama_token sample_duplex_token_id(struct common_sampler* smpl, struct omni_context* ctx_omni) {
     float* logits = llama_get_logits_ith(ctx_omni->ctx_llama, -1);
     if (ctx_omni->duplex_mode && logits != nullptr) {
         if (ctx_omni->special_token_listen >= 0) {
@@ -22,13 +19,39 @@ inline void sample_duplex_token_only(struct common_sampler* smpl,
         }
     }
     const llama_token id = common_sampler_sample(smpl, ctx_omni->ctx_llama, -1);
-    token_id = id;
     common_sampler_accept(smpl, id, true);
-    if (llama_vocab_is_eog(llama_model_get_vocab(llama_get_model(ctx_omni->ctx_llama)), id)) {
-        piece = "</s>";
-    } else {
-        piece = common_token_to_piece(ctx_omni->ctx_llama, id);
+    return id;
+}
+
+inline bool eval_single_token_staged(struct omni_context* ctx_omni,
+                                     common_params* params,
+                                     llama_token token_id,
+                                     int llm_n_embd,
+                                     std::vector<float>* chunk_hidden_states) {
+    kv_cache_slide_window(ctx_omni, params, 1);
+    llama_batch batch = llama_batch_get_one(&token_id, 1);
+    llama_pos pos = ctx_omni->n_past;
+    if (batch.pos == nullptr) batch.pos = &pos;
+    else batch.pos[0] = pos;
+
+    const bool want_emb = chunk_hidden_states != nullptr;
+    if (want_emb) llama_set_embeddings(ctx_omni->ctx_llama, true);
+    const int rc = llama_decode(ctx_omni->ctx_llama, batch);
+    if (rc == 0 && want_emb) {
+        if (const float* emb = llama_get_embeddings(ctx_omni->ctx_llama)) {
+            chunk_hidden_states->insert(chunk_hidden_states->end(), emb, emb + llm_n_embd);
+        } else {
+            llama_set_embeddings(ctx_omni->ctx_llama, false);
+            return false;
+        }
     }
+    if (want_emb) llama_set_embeddings(ctx_omni->ctx_llama, false);
+    if (rc != 0) {
+        LOG_ERR("%s : failed to eval token %d (n_past %d)\n", __func__, static_cast<int>(token_id), ctx_omni->n_past);
+        return false;
+    }
+    ctx_omni->n_past += 1;
+    return true;
 }
 
 enum class OmniStagedDecodeStep { Continue, Break, Error };
@@ -49,9 +72,11 @@ inline OmniStagedDecodeStep duplex_decode_staged_step(
         std::vector<float>& chunk_hidden_states,
         omni::staged::Decoded& output,
         std::vector<std::int32_t>* deferred_tail) {
-    llama_token sampled_token = 0;
-    std::string sampled_piece;
-    sample_duplex_token_only(ctx_omni->ctx_sampler, ctx_omni, sampled_token, sampled_piece);
+    if (chunk_hidden_states.empty() && max_chunk_tokens > 0) {
+        chunk_hidden_states.reserve(static_cast<std::size_t>(max_chunk_tokens) * llm_n_embd);
+        chunk_token_ids.reserve(static_cast<std::size_t>(max_chunk_tokens));
+    }
+    const llama_token sampled_token = sample_duplex_token_id(ctx_omni->ctx_sampler, ctx_omni);
     total_tokens_generated++;
 
     const OmniTokenType token_type = get_token_type(ctx_omni, sampled_token);
@@ -88,30 +113,25 @@ inline OmniStagedDecodeStep duplex_decode_staged_step(
     }
 
     const bool text_token = is_valid_tts_token(sampled_token);
+    if (!eval_single_token_staged(ctx_omni, params, sampled_token, llm_n_embd,
+                                  text_token ? &chunk_hidden_states : nullptr)) {
+        return OmniStagedDecodeStep::Error;
+    }
     if (text_token) {
-        float* hidden_states = nullptr;
-        if (!eval_id_with_hidden(ctx_omni, params, sampled_token, &ctx_omni->n_past, hidden_states) ||
-            hidden_states == nullptr) {
-            std::free(hidden_states);
-            return OmniStagedDecodeStep::Error;
-        }
-        std::unique_ptr<float, decltype(&std::free)> hidden_owner(hidden_states, std::free);
         chunk_token_ids.push_back(sampled_token);
-        chunk_hidden_states.insert(chunk_hidden_states.end(),
-                                   hidden_states, hidden_states + llm_n_embd);
         jl++;
         current_chunk_tokens++;
         if (max_chunk_tokens > 0 && current_chunk_tokens >= max_chunk_tokens) {
             chunk_limit_reached = true;
         }
-    } else {
-        if (!eval_id(ctx_omni, params, sampled_token, &ctx_omni->n_past)) {
-            return OmniStagedDecodeStep::Error;
-        }
     }
 
     output.kv_body.push_back({sampled_token, true, text_token});
-    response += sampled_piece;
+    if (llama_vocab_is_eog(llama_model_get_vocab(llama_get_model(ctx_omni->ctx_llama)), sampled_token)) {
+        response += "</s>";
+    } else {
+        response += common_token_to_piece(ctx_omni->ctx_llama, sampled_token);
+    }
     return OmniStagedDecodeStep::Continue;
 }
 

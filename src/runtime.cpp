@@ -1,6 +1,7 @@
 #include "omni/runtime.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <functional>
 #include <limits>
@@ -125,14 +126,9 @@ std::string_view config_problem(const Config& c) noexcept {
     return {};
 }
 
-RuntimeId new_runtime_id() {
+RuntimeId new_runtime_id() noexcept {
     static std::atomic<RuntimeId> next{1};
-    RuntimeId value = next.load(std::memory_order_relaxed);
-    for (;;) {
-        if (value == std::numeric_limits<RuntimeId>::max())
-            throw std::overflow_error("Runtime instance identity space exhausted");
-        if (next.compare_exchange_weak(value, value + 1, std::memory_order_relaxed)) return value;
-    }
+    return next.fetch_add(1, std::memory_order_relaxed);
 }
 
 std::size_t index(Id id) noexcept { return static_cast<std::size_t>(id - 1); }
@@ -621,7 +617,15 @@ void reduce(Snapshot& next, RuntimeId runtime_id, const Event& event, std::vecto
     }, event);
 }
 
-template<class Enum> bool known(Enum value) noexcept { return to_string(value) != "<invalid>"; }
+inline bool known(Life v) noexcept { return v >= Life::Uninit && v <= Life::Quarantined; }
+inline bool known(Phase v) noexcept { return v >= Phase::Listening && v <= Phase::Speaking; }
+inline bool known(Stage v) noexcept { return v >= Stage::Encode && v <= Stage::T2W; }
+inline bool known(InputState v) noexcept { return v >= InputState::Absent && v <= InputState::Aborted; }
+inline bool known(ChunkState v) noexcept { return v >= ChunkState::None && v <= ChunkState::Buffered; }
+inline bool known(SlotState v) noexcept { return v >= SlotState::Free && v <= SlotState::Retiring; }
+inline bool known(StopReason v) noexcept { return v >= StopReason::None && v <= StopReason::Fault; }
+inline bool known(ActionKind v) noexcept { return v >= ActionKind::Init && v <= ActionKind::SealSpeech; }
+inline bool known(Detail v) noexcept { return v >= Detail::None && v <= Detail::Buffered; }
 
 } // namespace
 
@@ -631,14 +635,18 @@ std::optional<ChunkState> State::chunk_for(Id id) const noexcept {
     return chunk[*row];
 }
 
-ValidationResult validate_snapshot(const Snapshot& snapshot, const Config& config) {
+namespace {
+
+ValidationResult validate_snapshot_impl(const Snapshot& snapshot, const Config& config, bool check_config) {
     ValidationResult result;
     const auto fail = [&](std::string_view invariant, std::string_view detail) {
         result.ok = false;
         result.violations.emplace_back(std::string(invariant) + ": " + std::string(detail));
     };
-    if (const auto problem = config_problem(config); !problem.empty()) {
-        fail("Config", problem); return result;
+    if (check_config) {
+        if (const auto problem = config_problem(config); !problem.empty()) {
+            fail("Config", problem); return result;
+        }
     }
     const State& s = snapshot.state;
     if (s.rolling.has_value() != config.rolling || s.input.size() != s.chunk.size() ||
@@ -785,6 +793,12 @@ ValidationResult validate_snapshot(const Snapshot& snapshot, const Config& confi
     return result;
 }
 
+} // namespace
+
+ValidationResult validate_snapshot(const Snapshot& snapshot, const Config& config) {
+    return validate_snapshot_impl(snapshot, config, true);
+}
+
 Runtime::Runtime(Config config)
     : config_(config), runtime_id_(0), owner_thread_(std::this_thread::get_id()) {
     if (const auto problem = config_problem(config); !problem.empty())
@@ -801,6 +815,7 @@ Runtime::Runtime(Config config)
     current_.state.slot_owner.assign(slots, 0);
     current_.state.slot_lease.assign(slots, 0);
     runtime_id_ = new_runtime_id();
+    scratch_ = current_;
 }
 
 bool Runtime::on_owner_thread() const noexcept { return owner_thread_ == std::this_thread::get_id(); }
@@ -809,37 +824,54 @@ void Runtime::require_owner_thread() const {
     if (!on_owner_thread()) throw std::logic_error("Runtime state belongs to its constructing control thread");
 }
 
+const State& Runtime::state() const { require_owner_thread(); return current_.state; }
+
+bool Runtime::can_apply(const Event& event) const {
+    require_owner_thread();
+    const ApplyStatus status = check_event(current_.state, config_, runtime_id_, event).status;
+    return status == ApplyStatus::Applied || status == ApplyStatus::Stuttered;
+}
+
 Snapshot Runtime::snapshot() const { require_owner_thread(); return current_; }
 
-ValidationResult Runtime::validate() const { require_owner_thread(); return validate_snapshot(current_, config_); }
+ValidationResult Runtime::validate() const { require_owner_thread(); return validate_snapshot_impl(current_, config_, false); }
 
 ApplyResult Runtime::apply(const Event& event) {
     if (!on_owner_thread()) return {ApplyStatus::WrongThread, "event must be posted to the owning control thread", {}};
     const Guard guard = check_event(current_.state, config_, runtime_id_, event);
     if (guard.status != ApplyStatus::Applied) return {guard.status, std::string(guard.message), {}};
 
-    // All allocations, effects and invariant diagnostics occur on private
-    // candidate values. Commit is one noexcept swap and emits one TLA event.
-    Snapshot candidate = current_;
+    // All mutations and invariant diagnostics occur on private scratch_ (reusing vector capacities).
+    // Commit is one noexcept swap and emits one TLA event.
+    scratch_ = current_;
     ApplyResult result{ApplyStatus::Applied, {}, {}};
-    reduce(candidate, runtime_id_, event, result.effects);
-    trim_media(candidate.state);
-    const ValidationResult validation = validate_snapshot(candidate, config_);
+    reduce(scratch_, runtime_id_, event, result.effects);
+    trim_media(scratch_.state);
+    const ValidationResult validation = validate_snapshot_impl(scratch_, config_, false);
     if (!validation.ok)
         return {ApplyStatus::InvariantViolation, validation.violations.front(), {}};
     static_assert(std::is_nothrow_swappable_v<Snapshot>);
     using std::swap;
-    swap(current_, candidate);
+    swap(current_, scratch_);
     return result;
 }
 
 std::vector<Event> Runtime::enabled_events() const {
     require_owner_thread();
     const State& s = current_.state;
-    std::vector<Event> candidates{
+    static constexpr std::array<Event, 7> head_events{
         events::InitSystem{}, events::AdmitInput{}, events::SealSpeech{}, events::StartEncode{},
         events::StartLlm{}, events::StartTts{}, events::StartT2w{}
     };
+    static constexpr std::array<Event, 12> tail_events{
+        events::BeginRender{}, events::CommitRender{}, events::UserInterrupt{},
+        events::BeginSuspend{}, events::CompleteSuspend{}, events::Resume{},
+        events::RequestClose{}, events::FinishScenario{}, events::ReportFault{},
+        events::CompleteClose{}, events::Quarantine{}, events::TerminalStutter{}
+    };
+    std::vector<Event> candidates;
+    candidates.reserve(head_events.size() + s.jobs.size() * 3 + s.chunk.size() + config_.num_slots + tail_events.size());
+    candidates.insert(candidates.end(), head_events.begin(), head_events.end());
     for (const Job& job : s.jobs) {
         const JobToken token{runtime_id_, job};
         switch (job.stage) {
@@ -860,13 +892,9 @@ std::vector<Event> Runtime::enabled_events() const {
         if (s.chunk[i] == ChunkState::Ready) candidates.emplace_back(events::PublishAudio{media_id(s, i)});
     }
     for (Id slot = 1; slot <= config_.num_slots; ++slot) candidates.emplace_back(events::ReclaimSlot{slot});
-    for (Event event : std::vector<Event>{
-             events::BeginRender{}, events::CommitRender{}, events::UserInterrupt{},
-             events::BeginSuspend{}, events::CompleteSuspend{}, events::Resume{},
-             events::RequestClose{}, events::FinishScenario{}, events::ReportFault{},
-             events::CompleteClose{}, events::Quarantine{}, events::TerminalStutter{}})
-        candidates.push_back(std::move(event));
+    candidates.insert(candidates.end(), tail_events.begin(), tail_events.end());
     std::vector<Event> enabled;
+    enabled.reserve(candidates.size());
     for (Event& event : candidates) {
         const ApplyStatus status = check_event(s, config_, runtime_id_, event).status;
         if (status == ApplyStatus::Applied || status == ApplyStatus::Stuttered)

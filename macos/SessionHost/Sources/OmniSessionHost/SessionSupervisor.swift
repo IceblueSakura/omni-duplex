@@ -62,25 +62,33 @@ import Foundation
         // for order and backpressure; no unbounded async stream or log queue.
         Task.detached { [weak self] in
             var partial = Data()
+            var readOffset = 0
             var buffer = [UInt8](repeating: 0, count: 8192)
             do {
                 while true {
-                    // Foundation's read(upToCount:) may wait to fill the entire
-                    // request on a live pipe. A single POSIX read returns the
-                    // available bytes without waiting for the next command.
                     let n = buffer.withUnsafeMutableBytes { Darwin.read(reader.fileDescriptor, $0.baseAddress, $0.count) }
                     if n == 0 { break }
                     if n < 0 && errno == EINTR { continue }
                     guard n > 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
                     partial.append(contentsOf: buffer[..<n])
-                    while let lf = partial.firstIndex(of: 10) {
-                        guard partial.distance(from: partial.startIndex, to: lf) <= 65536 else { throw CocoaError(.fileReadTooLarge) }
-                        let line = Data(partial[..<lf]); partial.removeSubrange(...lf)
+                    while let lf = partial[readOffset...].firstIndex(of: 10) {
+                        let lineLen = lf - readOffset
+                        guard lineLen <= 65536 else { throw CocoaError(.fileReadTooLarge) }
+                        let line = Data(partial[readOffset..<lf])
+                        readOffset = lf + 1
                         await self?.line(id, line)
                     }
-                    guard partial.count <= 65536 else { throw CocoaError(.fileReadTooLarge) }
+                    if readOffset == partial.count {
+                        partial.removeAll(keepingCapacity: true)
+                        readOffset = 0
+                    } else if readOffset >= 16384 {
+                        partial.removeFirst(readOffset)
+                        readOffset = 0
+                    }
+                    guard partial.count - readOffset <= 65536 else { throw CocoaError(.fileReadTooLarge) }
                 }
-                await self?.endOfPipe(id, partial.isEmpty ? nil : "truncated event")
+                let remaining = partial.count - readOffset
+                await self?.endOfPipe(id, remaining == 0 ? nil : "truncated event")
             } catch { await self?.endOfPipe(id, error.localizedDescription) }
         }
         receive(["event": "started", "session": id, "pid": p.processIdentifier])

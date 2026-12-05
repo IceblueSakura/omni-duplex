@@ -187,4 +187,8 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+#ifndef OMNI_SESSION_FIXTURE
+void install_vocoder_wake(void (*fn)(void*), void* ctx) noexcept;
+#endif
+
 } // namespace omni::staged

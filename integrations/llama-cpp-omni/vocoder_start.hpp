@@ -12,5 +12,7 @@ struct Token2WavTimings {
 
 // Bound only for the duration of a staged waveform call, on its own thread.
 extern thread_local std::atomic_bool* cpu_vocoder_active;
+extern thread_local void (*cpu_vocoder_wake)(void*);
+extern thread_local void* cpu_vocoder_wake_ctx;
 extern thread_local Token2WavTimings* t2w_timings;
 }

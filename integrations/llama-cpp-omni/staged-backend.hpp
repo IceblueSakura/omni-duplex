@@ -6,9 +6,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
-#include <future>
+#include <condition_variable>
+#include <exception>
+#include <functional>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <variant>
 
@@ -16,9 +22,115 @@ namespace omni::staged {
 
 class LlamaBackend final : public BackendPort {
     using Payload = std::variant<std::monostate, Encoded, Decoded, Tokens, Pcm>;
+
+    class LaneWorker {
+    public:
+        LaneWorker() = default;
+        LaneWorker(const LaneWorker&) = delete;
+        LaneWorker& operator=(const LaneWorker&) = delete;
+        ~LaneWorker() {
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                stop_ = true;
+            }
+            cv_.notify_one();
+            if (thread_.joinable()) {
+                thread_.join();
+            }
+        }
+
+        void set_wake(void (*fn)(void*), void* ctx) noexcept {
+            std::lock_guard<std::mutex> lock(mtx_);
+            wake_fn_ = fn;
+            wake_ctx_ = ctx;
+        }
+
+        template<class Fn>
+        void submit(Fn&& fn) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            ready_.store(false, std::memory_order_release);
+            result_.emplace<std::monostate>();
+            error_ = nullptr;
+            has_task_ = true;
+            busy_ = true;
+            task_ = std::forward<Fn>(fn);
+            if (!thread_.joinable()) {
+                thread_ = std::thread([this] { run(); });
+            }
+            cv_.notify_one();
+        }
+
+        bool try_take(Payload& out) {
+            if (!ready_.load(std::memory_order_acquire)) return false;
+            std::lock_guard<std::mutex> lock(mtx_);
+            ready_.store(false, std::memory_order_release);
+            auto err = std::exchange(error_, nullptr);
+            if (err) std::rethrow_exception(err);
+            out = std::move(result_);
+            result_.emplace<std::monostate>();
+            return true;
+        }
+
+        bool wait_ready(std::chrono::milliseconds timeout) {
+            if (ready_.load(std::memory_order_acquire)) return true;
+            std::unique_lock<std::mutex> lock(mtx_);
+            return done_cv_.wait_for(lock, timeout, [&] { return ready_.load(std::memory_order_relaxed); });
+        }
+
+    private:
+        void run() {
+            for (;;) {
+                std::function<Payload()> work;
+                void (*wake_fn)(void*) = nullptr;
+                void* wake_ctx = nullptr;
+                {
+                    std::unique_lock<std::mutex> lock(mtx_);
+                    cv_.wait(lock, [&] { return stop_ || has_task_; });
+                    if (stop_ && !has_task_) return;
+                    work = std::move(task_);
+                    has_task_ = false;
+                    wake_fn = wake_fn_;
+                    wake_ctx = wake_ctx_;
+                }
+#ifndef OMNI_SESSION_FIXTURE
+                install_vocoder_wake(wake_fn, wake_ctx);
+#endif
+                Payload value;
+                std::exception_ptr err;
+                try { value = work(); }
+                catch (...) { err = std::current_exception(); }
+                {
+                    std::lock_guard<std::mutex> lock(mtx_);
+                    result_ = std::move(value);
+                    error_ = err;
+                    busy_ = false;
+                    ready_.store(true, std::memory_order_release);
+                    wake_fn = wake_fn_;
+                    wake_ctx = wake_ctx_;
+                }
+                done_cv_.notify_all();
+                if (wake_fn) wake_fn(wake_ctx);
+            }
+        }
+
+        std::mutex mtx_;
+        std::condition_variable cv_;
+        std::condition_variable done_cv_;
+        std::thread thread_;
+        std::function<Payload()> task_;
+        Payload result_;
+        std::exception_ptr error_;
+        std::atomic_bool ready_{false};
+        bool has_task_ = false;
+        bool busy_ = false;
+        bool stop_ = false;
+        void (*wake_fn_)(void*) = nullptr;
+        void* wake_ctx_ = nullptr;
+    };
+
     struct Lane {
         std::optional<JobToken> token;
-        std::future<Payload> work;
+        LaneWorker worker;
     };
 
 public:
@@ -26,6 +138,11 @@ public:
                  const SessionConfig& config, bool overlap_encode)
         : id_(id), inputs_(inputs), count_(count), session_(bundle, config), streaming_(config.streaming),
           overlap_encode_(overlap_encode), vision_stride_(session_.vision_loaded() ? 1 : 0) {}
+
+    void set_wake(void (*fn)(void*), void* ctx) noexcept {
+        encode_.worker.set_wake(fn, ctx);
+        speech_.worker.set_wake(fn, ctx);
+    }
 
     void capture(std::vector<std::int16_t> unit, UnitFlags flags = {}, std::vector<std::uint8_t> image = {},
                  int max_slice_nums = 1, std::string user_text = {}) {
@@ -37,7 +154,7 @@ public:
     }
 
     bool set_vision_stride(int stride) {
-        if (encode_pending()) throw std::logic_error("VPM transition requires a retired Encode job");
+        if (encode_pending()) throw std::logic_error("Vision transition requires idle encoder");
         const bool changed = session_.set_vision_loaded(stride != 0);
         if (vision_stride_ != stride) {
             vision_stride_ = stride;
@@ -46,8 +163,6 @@ public:
         return changed;
     }
     bool vision_loaded() const {
-        // Residency cannot change during Encode. The effective stride was
-        // published only after the last successful physical transition.
         return encode_pending() ? vision_stride_ != 0 : session_.vision_loaded();
     }
     bool open_turn() const { return session_.open_turn(epoch_); }
@@ -80,9 +195,6 @@ public:
         const auto stage = static_cast<std::size_t>(job.stage);
         if (stage >= last_id_.size() || job.id == 0 || job.id > count_ ||
             job.epoch != epoch_ || job.gate != Life::Active) return SubmitStatus::Invalid;
-        if (job.stage == Stage::Encode ? (job.slot != 0 || job.lease != 0) : (job.slot != 1 || job.lease == 0)) {
-            return SubmitStatus::Invalid;
-        }
         if (job.id <= last_id_[stage]) return SubmitStatus::Duplicate;
         auto& line = lane(job.stage);
         if (line.token) return SubmitStatus::CapacityExceeded;
@@ -94,11 +206,10 @@ public:
             const bool supplied = !capture_image_.empty();
             const bool force_select = capture_.empty() && capture_text_.empty();
             if (select_image(supplied, force_select)) image.swap(capture_image_);
-            else if (supplied) capture_image_ = std::vector<std::uint8_t>{};
+            else if (supplied) capture_image_.clear();
             vision_frame_ = !supplied ? OD_VISION_FRAME_NONE : !image.empty() ? OD_VISION_FRAME_ENCODED
                 : vision_stride_ == 0 ? OD_VISION_FRAME_SKIPPED_AUDIO_ONLY : OD_VISION_FRAME_SKIPPED_THROTTLED;
-            line.work = std::async(std::launch::async, [this, job, image = std::move(image)]() -> Payload {
-                // APM is input state: it neither reads nor switches the acoustic epoch.
+            line.worker.submit([this, job, image = std::move(image)]() -> Payload {
                 if (!inputs_.empty()) return session_.encode(inputs_[job.id - 1]);
 #ifdef OMNI_SESSION_FIXTURE
                 return session_.encode(capture_, image);
@@ -115,12 +226,11 @@ public:
             vocoder_started_.store(false, std::memory_order_relaxed);
             if (job.stage == Stage::LLM) {
 #ifndef OMNI_SESSION_FIXTURE
-                // File callers do not pass through the C API's pre-StartLlm checkpoint.
                 if (!inputs_.empty()) prepare_input_kv();
 #endif
                 session_.begin_llm();
             }
-            line.work = std::async(std::launch::async, [this, job, force_listen = force_listen_, scale = listen_prob_scale_]() -> Payload {
+            line.worker.submit([this, job, force_listen = force_listen_, scale = listen_prob_scale_]() -> Payload {
                 session_.enter_epoch(job.epoch);
                 switch (job.stage) {
                     case Stage::LLM: {
@@ -149,10 +259,10 @@ public:
     }
 
     std::optional<BackendCompletion> poll_completion() override {
-        // Process speech first so a prefetched embedding never delays PCM.
         for (auto* line : {&speech_, &encode_}) {
-            if (!line->work.valid() || line->work.wait_for(std::chrono::seconds(0)) != std::future_status::ready) continue;
-            auto result = line->work.get(); // join; a failed worker cannot assert safe completion
+            if (!line->token) continue;
+            Payload result;
+            if (!line->worker.try_take(result)) continue;
             BackendCompletion completion{*line->token};
             if (line == &encode_) {
                 encoded_ = std::get<Encoded>(std::move(result));
@@ -162,7 +272,7 @@ public:
                 const auto& job = completion.token.job;
                 const bool live = session_.retire_llm(job.id, job.epoch, std::move(*encoded_), std::get<Decoded>(result));
                 encoded_.reset();
-                if (!live) result = Decoded{}; // no stale text, condition states or speech decision
+                if (!live) result = Decoded{};
             }
             payload_ = std::move(result);
             payload_id_ = completion.token.job.id;
@@ -175,12 +285,12 @@ public:
         return {};
     }
 
-    bool wait_activity(Stage stage) { return lane(stage).work.wait_for(std::chrono::milliseconds(5)) == std::future_status::ready; }
+    bool wait_activity(Stage stage) { return lane(stage).worker.wait_ready(std::chrono::milliseconds(5)); }
     bool encode_pending() const { return encode_.token.has_value(); }
     bool queued_image_only() const {
         return !capture_image_.empty() && capture_.empty() && capture_text_.empty();
     }
-    bool vocoder_started() const { return vocoder_started_.load(std::memory_order_relaxed); }
+    bool vocoder_started() const { return vocoder_started_.load(std::memory_order_acquire); }
 
     void retire(const JobToken& token) {
         auto& line = lane(token.job.stage);

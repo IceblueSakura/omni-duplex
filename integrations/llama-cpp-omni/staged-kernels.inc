@@ -1,8 +1,12 @@
 // Appended to the pinned source overlay to reach private synchronous kernels.
 #include "vocoder_start.hpp"
 
+#include <array>
+#include <cmath>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 
 bool omni_image_embed_make_chunks_with_bytes(vision_ctx* ctx, int n_threads, const std::uint8_t* bytes,
                                              std::size_t size, std::vector<std::vector<float>>& chunks) {
@@ -33,20 +37,25 @@ void BundleProgress::report(Stage stage, bool vision) const noexcept {
 }
 
 thread_local std::atomic_bool* cpu_vocoder_active = nullptr;
+thread_local void (*cpu_vocoder_wake)(void*) = nullptr;
+thread_local void* cpu_vocoder_wake_ctx = nullptr;
 thread_local Token2WavTimings* t2w_timings = nullptr;
 
 namespace {
+std::mutex g_mel_filter_mtx;
+std::unordered_map<const audition_ctx*, std::shared_ptr<const whisper_preprocessor::whisper_filters>> g_mel_filters;
+
 void configure_vision(omni_context* ctx, vision_ctx* vision) {
-    if (!vision) throw std::runtime_error("native VPM initialization failed; see upstream log");
+    if (!vision) throw std::runtime_error("Vision model initialization failed");
     if (vision_n_mmproj_embd(vision) != llama_model_n_embd(llama_get_model(ctx->ctx_llama))) {
-        throw std::runtime_error("VPM projection width does not match the LLM");
+        throw std::runtime_error("Vision encoder output does not match the language model");
     }
     vision_set_max_slice_nums(vision, 1); // one overview, no tiled slices
 }
 
 void require_vision_model(const std::string& path) {
     if (!std::filesystem::is_regular_file(path)) {
-        throw std::runtime_error("VPM model file not found: " + path);
+        throw std::runtime_error("Vision model file not found: " + std::filesystem::path(path).filename().string());
     }
 }
 
@@ -94,6 +103,10 @@ omni_context* load_native_bundle(const BundleConfig& config, const BundleProgres
 }
 
 void free_native_bundle(omni_context* ctx) {
+    if (ctx && ctx->ctx_audio) {
+        std::lock_guard<std::mutex> lock(g_mel_filter_mtx);
+        g_mel_filters.erase(ctx->ctx_audio);
+    }
     std::unique_ptr<common_params> params(ctx->params);
     omni_free(ctx);
 }
@@ -203,14 +216,77 @@ void llm_tokenize_literal(omni_context* ctx, const std::string& text, std::vecto
     out = std::move(tokens);
 }
 
+bool apm_encode_pcm16(omni_context* ctx, int n_threads, const std::int16_t* pcm, std::size_t frames, Encoded& out) {
+    if (!ctx || !ctx->ctx_audio || !pcm || frames == 0) return false;
+    std::shared_ptr<const whisper_preprocessor::whisper_filters> filters;
+    {
+        std::lock_guard<std::mutex> lock(g_mel_filter_mtx);
+        auto it = g_mel_filters.find(ctx->ctx_audio);
+        if (it == g_mel_filters.end()) {
+            it = g_mel_filters.emplace(ctx->ctx_audio,
+                std::make_shared<whisper_preprocessor::whisper_filters>(audition_get_mel_filters(ctx->ctx_audio))).first;
+        }
+        filters = it->second;
+    }
+    if (!filters || filters->n_mel == 0 || filters->n_fft == 0) return false;
+
+    const std::size_t chunk_samples = 1600;
+    const std::size_t padded_frames = ((frames + chunk_samples - 1) / chunk_samples) * chunk_samples;
+    std::vector<float> pcm_f32(padded_frames, 0.0f);
+    constexpr float scale = 1.0f / 32768.0f;
+    for (std::size_t i = 0; i < frames; ++i) pcm_f32[i] = static_cast<float>(pcm[i]) * scale;
+
+    std::vector<whisper_preprocessor::whisper_mel> mel_chunks;
+    if (!whisper_preprocessor::preprocess_audio(pcm_f32.data(), pcm_f32.size(), *filters, mel_chunks) || mel_chunks.empty()) {
+        return false;
+    }
+    auto& spec = mel_chunks.front();
+    audition_audio_f32 mel_f32{};
+    mel_f32.nx = spec.n_len;
+    mel_f32.ny = spec.n_mel;
+    mel_f32.buf = std::move(spec.data);
+
+    const int n_tokens = audition_n_output_tokens(ctx->ctx_audio, &mel_f32);
+    const int n_embd = audition_n_mmproj_embd(ctx->ctx_audio);
+    if (n_tokens <= 0 || n_embd <= 0) return false;
+
+    out.embedding.resize(static_cast<std::size_t>(n_tokens) * static_cast<std::size_t>(n_embd));
+    if (!audition_audio_encode(ctx->ctx_audio, n_threads, &mel_f32, out.embedding.data())) {
+        out.embedding.clear();
+        return false;
+    }
+    out.positions = n_tokens;
+    return true;
+}
+
 bool llm_prefill_text(omni_context* ctx, const char* text) {
     return eval_string(ctx, ctx->params, text, ctx->params->n_batch, &ctx->n_past, false);
 }
 
 bool llm_prefill_tokens(omni_context* ctx, const std::vector<std::int32_t>& tokens) {
     if (tokens.empty()) return true;
-    std::vector<llama_token> tmp(tokens.begin(), tokens.end());
-    return eval_tokens(ctx, ctx->params, tmp, ctx->params->n_batch, &ctx->n_past);
+    static_assert(std::is_same_v<llama_token, std::int32_t>);
+    const int total = static_cast<int>(tokens.size());
+    const int batch_limit = std::max(1, ctx->params->n_batch);
+    for (int i = 0; i < total; i += batch_limit) {
+        const int n_eval = std::min(batch_limit, total - i);
+        kv_cache_slide_window(ctx, ctx->params, n_eval);
+        llama_batch batch = llama_batch_get_one(const_cast<llama_token*>(tokens.data() + i), n_eval);
+        std::array<llama_pos, 512> stack_pos;
+        std::vector<llama_pos> heap_pos;
+        if (!batch.pos) {
+            if (static_cast<std::size_t>(n_eval) <= stack_pos.size()) {
+                batch.pos = stack_pos.data();
+            } else {
+                heap_pos.resize(static_cast<std::size_t>(n_eval));
+                batch.pos = heap_pos.data();
+            }
+        }
+        for (int j = 0; j < n_eval; ++j) batch.pos[j] = ctx->n_past + j;
+        if (llama_decode(ctx->ctx_llama, batch) != 0) return false;
+        ctx->n_past += n_eval;
+    }
+    return true;
 }
 
 bool llm_prefill_embeddings(omni_context* ctx, float* data, int positions) {
