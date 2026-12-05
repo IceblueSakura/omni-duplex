@@ -232,5 +232,5 @@ M1 的 `omni::Runtime` 采用[双模式同核](architecture.md#31-有限与滚�
 
 ## 7. 关联文档索引
 
-- 仓库内部：[架构总览](architecture.md) · [三方协议对齐](protocol-alignment.md) · [后端接入契约](backend-contract.md) · [现行 P0 进程协议](session-protocol.md) · [KV 交错回滚规约](../formal/specs/KvInterleave.tla) · [M5 对照验证](../verification/duplex-ab/README.md)
+- 仓库内部：[架构总览](architecture.md) · [三方协议对齐](protocol-alignment.md) · [后端接入契约](backend-contract.md) · [现行 P0 进程协议](session-protocol.md) · [KV 交错回滚规约](../formal/specs/KvInterleave.tla) · [M5 对照验证](../verification/duplex-ab/README.md) · [Omni 全功能补齐清单](feature-roadmap.md) · [性能与内存优化清单](performance-roadmap.md)
 - 邻仓客户端规格（`minicpm-design`）：`docs/01-product.md`、`docs/02-structure.md`、`docs/04-privacy.md`、`docs/07-platforms.md`、`docs/08-client-architecture.md`、`docs/09-live-session.md`

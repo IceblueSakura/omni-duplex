@@ -44,6 +44,8 @@ flowchart LR
 | [macOS 宿主与会话接口](docs/session-protocol.md) | Swift 宿主控制独立推理进程、提前结束的尾音、限时强关、重启和无界面验收 |
 | [常驻 Helper 与内存帧协议](docs/helper-protocol.md) | `libomni_duplex` 内存 C API、v1 二进制帧、`ResidentHelperHost` 与沙盒目录 bookmark 授权 |
 | [构建与验证记录](docs/verification.md) | macOS（Apple Clang + Metal 宿主机）与历史 Linux 基线上的测试、TLA+ 重放与 M5 验证结果 |
+| [Omni 全功能补齐清单](docs/feature-roadmap.md) | 第一阶段（优先）：对照 MiniCPM-o / Omni 全功能的差距分析与分阶段功能完善清单（P0–P2） |
+| [性能与内存优化清单](docs/performance-roadmap.md) | 第二阶段（功能补齐后）：Apple M5 实测性能基线、已排除负优化与分优先级性能优化清单（P0–P2） |
 | [形式化规约说明](formal/README.md) | 三份 TLA+ 规约（主运行时、KV 交错恢复、流式边界）、故障注入自检与独立运行方式 |
 
 ---
