@@ -34,6 +34,22 @@ constexpr std::uint8_t control = 1, input_pcm = 2, output_pcm = 3;
 constexpr std::size_t max_input = 65536 + 1, max_output = 1024 * 1024;
 constexpr std::size_t pcm_prefix = 28; // generation, seq, epoch, flags
 
+std::optional<uint64_t> current_footprint_bytes() {
+#ifdef __APPLE__
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS &&
+        count >= TASK_VM_INFO_REV1_COUNT) {
+        return info.phys_footprint;
+    }
+#endif
+    return std::nullopt;
+}
+
+void add_footprint(json& fields) {
+    if (const auto bytes = current_footprint_bytes()) fields["footprint_bytes"] = *bytes;
+}
+
 template<class T> T le(std::span<const uint8_t> bytes, std::size_t offset = 0) {
     T value = 0;
     for (std::size_t i = 0; i < sizeof(T); ++i) value |= static_cast<T>(bytes[offset + i]) << (8 * i);
@@ -158,6 +174,23 @@ json metrics_json(const od_unit_metrics& m) {
     return out;
 }
 
+json summary_json(const od_session_summary& s) {
+    json out = json::object();
+    if (s.present & OD_SUMMARY_TOTAL_UNITS) out["total_units"] = s.total_units;
+    if (s.present & OD_SUMMARY_SPEAK_UNITS) out["speak_units"] = s.speak_units;
+    if (s.present & OD_SUMMARY_LISTEN_UNITS) out["listen_units"] = s.listen_units;
+    if (s.present & OD_SUMMARY_LISTEN_WITH_TAIL_UNITS) out["listen_with_tail_units"] = s.listen_with_tail_units;
+    if (s.present & OD_SUMMARY_DROPPED_TURNS) out["dropped_turns"] = s.dropped_turns;
+    if (s.present & OD_SUMMARY_DROPPED_UNITS) out["dropped_units"] = s.dropped_units;
+    if (s.present & OD_SUMMARY_KV_PEAK_USED) out["kv_peak_used"] = s.kv_peak_used;
+    if (s.present & OD_SUMMARY_FIRST_PCM_MS) out["first_pcm_ms"] = s.first_pcm_ms;
+    if (s.present & OD_SUMMARY_DECISION_P50_MS) out["decision_p50_ms"] = s.decision_p50_ms;
+    if (s.present & OD_SUMMARY_DECISION_P95_MS) out["decision_p95_ms"] = s.decision_p95_ms;
+    if (s.present & OD_SUMMARY_UNIT_TOTAL_P50_MS) out["unit_total_p50_ms"] = s.unit_total_p50_ms;
+    if (s.present & OD_SUMMARY_UNIT_TOTAL_P95_MS) out["unit_total_p95_ms"] = s.unit_total_p95_ms;
+    return out;
+}
+
 std::string c_string(std::string value) {
     if (value.find('\0') != std::string::npos) throw std::invalid_argument("embedded NUL in a control string");
     return value;
@@ -222,7 +255,12 @@ private:
     }
 
     void command(std::string_view op, const json& request) {
-        if (op == "load_bundle") {
+        if (op == "get_status") {
+            json fields{{"bundle_loaded", bundle_ != nullptr}, {"session_active", session_ != nullptr},
+                        {"generation", generation_}};
+            add_footprint(fields);
+            frames_.event("status", std::move(fields));
+        } else if (op == "load_bundle") {
             if (bundle_) { reject(op, "bundle already loaded"); return; }
             const auto voice = c_string(request.at("reference_audio_path").get<std::string>());
             const bool scoped = request.contains("model_directory_bookmark");
@@ -245,18 +283,17 @@ private:
             options.n_threads = field_int(request, "n_threads", options.n_threads);
             const auto device = c_string(request.value("token2wav_device", std::string(options.token2wav_device)));
             options.token2wav_device = device.c_str();
-            frames_.event("bundle_loading", {{"stage", "mapping"}});
+            options.progress_user_data = &frames_;
+            options.progress_cb = [](const char* stage, float progress, void* data) {
+                json fields{{"stage", stage}};
+                if (std::isfinite(progress) && progress >= 0 && progress <= 1) fields["progress"] = progress;
+                static_cast<const Frames*>(data)->event("bundle_loading", std::move(fields));
+            };
             const auto result = od_bundle_open(&options, &bundle_);
             if (result != OD_OK) { checked(op, result); return; }
             model_access_ = std::move(access);
             json fields = json::object();
-#ifdef __APPLE__
-            task_vm_info_data_t info{};
-            mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-            if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
-                fields["footprint_bytes"] = info.phys_footprint;
-            }
-#endif
+            add_footprint(fields);
             frames_.event("bundle_ready", std::move(fields));
         } else if (op == "unload_bundle" || op == "shutdown") {
             if (session_) { reject(op, "close the active session first"); return; }
@@ -266,7 +303,13 @@ private:
                 bundle_ = nullptr;
                 model_access_.reset();
             }
-            frames_.event(op == "shutdown" ? "bye" : "bundle_unloaded");
+            if (op == "shutdown") {
+                frames_.event("bye");
+            } else {
+                json fields = json::object();
+                add_footprint(fields);
+                frames_.event("bundle_unloaded", std::move(fields));
+            }
             running_ = op != "shutdown";
         } else if (op == "create_session") {
             if (!bundle_ || session_) { reject(op, "requires a loaded, idle bundle"); return; }
@@ -348,7 +391,9 @@ private:
             case OD_RESUMED: name = "resumed"; break;
             case OD_CLOSED:
                 name = "closed"; fields["admitted"] = event.admitted; fields["committed"] = event.committed;
-                fields["aborted"] = event.aborted != 0; break;
+                fields["aborted"] = event.aborted != 0;
+                if (event.has_summary) fields["summary_metrics"] = summary_json(event.summary);
+                break;
             case OD_FAULTED:
                 name = "faulted"; fields["life"] = event.fault == OD_QUARANTINED ? "quarantined" : "failed";
                 fields["reason"] = std::string_view(event.text, event.text_size); break;
@@ -357,6 +402,10 @@ private:
         if (event.kind == OD_CLOSED || (event.kind == OD_FAULTED && event.fault != OD_QUARANTINED)) {
             if (od_session_destroy(session_) != OD_OK) throw std::runtime_error("terminated session cannot be released");
             session_ = nullptr;
+        }
+        if (event.kind == OD_SESSION_READY || event.kind == OD_UNIT_METRICS ||
+            event.kind == OD_RESUMED || event.kind == OD_CLOSED) {
+            add_footprint(fields);
         }
         frames_.event(name, std::move(fields));
         if (event.kind == OD_FAULTED && event.fault == OD_QUARANTINED) std::_Exit(EXIT_FAILURE);

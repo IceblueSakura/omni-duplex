@@ -3,6 +3,7 @@
 #include "model-files.hpp"
 #include "staged-backend.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <deque>
@@ -13,6 +14,17 @@ namespace {
 using namespace omni;
 using namespace omni::staged;
 namespace ev = omni::events;
+using Clock = std::chrono::steady_clock;
+
+double elapsed_ms(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+// Sorted nonempty samples. Compute ceil(n * percentile / 100) without overflow.
+double nearest_rank(const std::vector<double>& samples, std::size_t percentile) {
+    const auto n = samples.size();
+    return samples[n / 100 * percentile + (n % 100 * percentile + 99) / 100 - 1];
+}
 
 thread_local char last_error[512]{};
 od_status fail(od_status status, const char* message) noexcept {
@@ -63,7 +75,7 @@ static_assert(OD_PCM_INPUT_FRAMES == OD_PCM_INPUT_HZ && OD_PCM_INPUT_HZ == captu
 struct od_bundle {
     const std::thread::id owner = std::this_thread::get_id();
     ModelBundle weights;
-    explicit od_bundle(const BundleConfig& config) : weights(config) {}
+    od_bundle(const BundleConfig& config, const BundleProgress& progress) : weights(config, progress) {}
 };
 
 struct od_session {
@@ -80,9 +92,13 @@ struct od_session {
     bool aborted = false;
     bool quarantined = false;
     std::string failure;
+    od_session_summary summary{.present = OD_SUMMARY_TOTAL_UNITS | OD_SUMMARY_SPEAK_UNITS |
+        OD_SUMMARY_LISTEN_UNITS | OD_SUMMARY_LISTEN_WITH_TAIL_UNITS};
+    std::optional<Clock::time_point> first_admitted_at;
+    std::vector<double> decision_times, unit_wall_times;
 
     struct UnitTrace {
-        std::chrono::steady_clock::time_point started_at;
+        Clock::time_point started_at;
         Epoch epoch = 0;
         od_unit_metrics metrics{};
     };
@@ -100,6 +116,47 @@ struct od_session {
         item.value.epoch = epoch;
         item.value.unit_seq = seq;
         return item;
+    }
+
+    void observe_kv(const std::optional<KvTelemetry>& kv) {
+        if (!kv) return;
+        summary.present |= OD_SUMMARY_DROPPED_TURNS | OD_SUMMARY_DROPPED_UNITS | OD_SUMMARY_KV_PEAK_USED;
+        summary.dropped_turns = kv->dropped_turns;
+        summary.dropped_units = kv->dropped_units;
+        summary.kv_peak_used = std::max(summary.kv_peak_used, static_cast<uint64_t>(kv->used));
+    }
+
+    std::optional<KvTelemetry> maintain_kv() {
+        std::optional<KvTelemetry> before_slide;
+        auto kv = backend->maintain_kv(&before_slide);
+        observe_kv(before_slide);
+        observe_kv(kv);
+        return kv;
+    }
+
+    void record_unit_wall(od_unit_metrics& metrics, double wall) {
+        metrics.present |= OD_METRIC_UNIT_WALL | OD_METRIC_RTF;
+        metrics.ms_unit_wall = wall;
+        metrics.rtf = wall / 1000.0;
+        unit_wall_times.push_back(wall);
+    }
+
+    void close_summary(od_event& event) {
+        summary.total_units = event.admitted;
+        if (!decision_times.empty()) {
+            std::sort(decision_times.begin(), decision_times.end());
+            summary.present |= OD_SUMMARY_DECISION_P50_MS | OD_SUMMARY_DECISION_P95_MS;
+            summary.decision_p50_ms = nearest_rank(decision_times, 50);
+            summary.decision_p95_ms = nearest_rank(decision_times, 95);
+        }
+        if (!unit_wall_times.empty()) {
+            std::sort(unit_wall_times.begin(), unit_wall_times.end());
+            summary.present |= OD_SUMMARY_UNIT_TOTAL_P50_MS | OD_SUMMARY_UNIT_TOTAL_P95_MS;
+            summary.unit_total_p50_ms = nearest_rank(unit_wall_times, 50);
+            summary.unit_total_p95_ms = nearest_rank(unit_wall_times, 95);
+        }
+        event.has_summary = 1;
+        event.summary = summary;
     }
 
     void revoke_credit() {
@@ -149,7 +206,7 @@ struct od_session {
         if (stage == Stage::Encode) {
             if (!backend->encoded()) return;
             const auto& enc = *backend->encoded();
-            auto& trace = traces[id];
+            auto& trace = traces.at(id);
             trace.metrics.present |= OD_METRIC_APM;
             trace.metrics.ms_apm = enc.ms_apm;
             if (enc.ms_vpm) {
@@ -160,28 +217,26 @@ struct od_session {
         }
         if (stage == Stage::LLM) {
             if (state.life != Life::Active) return;
-            const auto kv = backend->maintain_kv();
+            const auto kv = maintain_kv();
             if (completion.token.job.epoch != state.epoch) return;
             const auto& dec = std::get<Decoded>(backend->payload());
-            auto& trace = traces[id];
+            auto& trace = traces.at(id);
             trace.epoch = state.epoch;
             trace.metrics.present |= OD_METRIC_LLM_PREFILL | OD_METRIC_LLM_DECODE | OD_METRIC_PENDING;
             trace.metrics.ms_llm_prefill = dec.ms_llm_prefill;
             trace.metrics.ms_llm_decode = dec.ms_llm_decode;
             trace.metrics.pending_units = state.admitted >= state.committed
                 ? static_cast<int32_t>(state.admitted - state.committed) : 0;
-            if (completion.decision == Decision::Listen && trace.started_at.time_since_epoch().count() > 0) {
-                const double wall = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - trace.started_at).count();
-                trace.metrics.present |= OD_METRIC_UNIT_WALL | OD_METRIC_RTF;
-                trace.metrics.ms_unit_wall = wall;
-                trace.metrics.rtf = wall / 1000.0;
-            }
+            // advance() runs with an empty queue; a live decision is delivered by this poll.
+            const auto wall = elapsed_ms(trace.started_at);
+            decision_times.push_back(wall);
+            if (completion.decision == Decision::Listen) record_unit_wall(trace.metrics, wall);
             auto& decision = emit(OD_DECISION, state.epoch, id);
             switch (completion.decision) {
-                case Decision::Listen: decision.value.decision = OD_LISTEN; break;
-                case Decision::Speak: decision.value.decision = OD_SPEAK; break;
-                case Decision::ListenWithTail: decision.value.decision = OD_LISTEN_WITH_TAIL; break;
+                case Decision::Listen: decision.value.decision = OD_LISTEN; ++summary.listen_units; break;
+                case Decision::Speak: decision.value.decision = OD_SPEAK; ++summary.speak_units; break;
+                case Decision::ListenWithTail:
+                    decision.value.decision = OD_LISTEN_WITH_TAIL; ++summary.listen_with_tail_units; break;
             }
             decision.text = dec.text;
             kv_payload(decision.value, kv);
@@ -193,7 +248,7 @@ struct od_session {
         if (stage == Stage::TTS) {
             if (state.life != Life::Active || completion.token.job.epoch != state.epoch) return;
             const auto& tok = std::get<Tokens>(backend->payload());
-            auto& trace = traces[id];
+            auto& trace = traces.at(id);
             trace.epoch = state.epoch;
             trace.metrics.present |= OD_METRIC_TTS;
             trace.metrics.ms_tts = tok.ms_tts;
@@ -202,7 +257,7 @@ struct od_session {
         if (stage == Stage::T2W) {
             if (state.life != Life::Active || completion.token.job.epoch != state.epoch) return;
             const auto& pcm = std::get<Pcm>(backend->payload());
-            auto& trace = traces[id];
+            auto& trace = traces.at(id);
             if (pcm.ms_t2w_mel) {
                 trace.metrics.present |= OD_METRIC_T2W_MEL;
                 trace.metrics.ms_t2w_mel = *pcm.ms_t2w_mel;
@@ -214,13 +269,7 @@ struct od_session {
             trace.metrics.present |= OD_METRIC_PENDING;
             trace.metrics.pending_units = state.admitted >= state.committed
                 ? static_cast<int32_t>(state.admitted - state.committed) : 0;
-            if (trace.started_at.time_since_epoch().count() > 0) {
-                const double wall = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - trace.started_at).count();
-                trace.metrics.present |= OD_METRIC_UNIT_WALL | OD_METRIC_RTF;
-                trace.metrics.ms_unit_wall = wall;
-                trace.metrics.rtf = wall / 1000.0;
-            }
+            record_unit_wall(trace.metrics, elapsed_ms(trace.started_at));
             auto& item = emit(OD_UNIT_METRICS, state.epoch, id);
             item.value.has_metrics = 1;
             item.value.metrics = trace.metrics;
@@ -286,10 +335,13 @@ struct od_session {
         }
         if (state.life == Life::Draining) {
             apply(ev::CompleteSuspend{});
-            kv_payload(emit(OD_SUSPENDED, state.epoch).value, backend->kv_status());
+            const auto kv = backend->kv_status();
+            observe_kv(kv);
+            kv_payload(emit(OD_SUSPENDED, state.epoch).value, kv);
         } else if (state.life == Life::Suspended && finishing) {
             apply(ev::RequestClose{});
         } else if (state.life == Life::Closing) {
+            if (state.stop_reason != StopReason::Fault) observe_kv(backend->kv_status());
             apply(ev::CompleteClose{});
             backend.reset(); // safe reset before terminal event and bundle reuse
             if (state.stop_reason == StopReason::Fault) {
@@ -301,12 +353,13 @@ struct od_session {
                 item.admitted = state.admitted;
                 item.committed = state.committed;
                 item.aborted = aborted;
+                close_summary(item);
             }
         } else if (state.life == Life::Active && finishing) {
             if (backend->open_turn()) {
                 apply(ev::SealSpeech{});
                 const auto tail_id = state.admitted + 1;
-                traces[tail_id] = {.started_at = std::chrono::steady_clock::now(), .epoch = state.epoch};
+                traces[tail_id] = {.started_at = Clock::now(), .epoch = state.epoch};
                 backend->prepare_tail(tail_id);
             } else {
                 apply(ev::FinishScenario{});
@@ -351,11 +404,14 @@ struct od_session {
         if (pending.size() + reserve > event_capacity) return fail(OD_BLOCKED, "poll pending events before issuing another command");
         const bool active = state.life == Life::Active && !finishing;
         switch (command) {
-            case OD_START:
+            case OD_START: {
                 if (state.life != Life::Uninit) break;
                 apply(ev::InitSystem{});
-                kv_payload(emit(OD_SESSION_READY, 1).value, backend->kv_status());
+                const auto kv = backend->kv_status();
+                observe_kv(kv);
+                kv_payload(emit(OD_SESSION_READY, 1).value, kv);
                 return OD_OK;
+            }
             case OD_INTERRUPT:
             case OD_FORCE_LISTEN_ON:
             case OD_FORCE_LISTEN_OFF: {
@@ -380,7 +436,7 @@ struct od_session {
             case OD_RESUME:
                 if (state.life != Life::Suspended || finishing) break;
                 apply(ev::Resume{});
-                kv_payload(emit(OD_RESUMED, state.epoch).value, backend->maintain_kv());
+                kv_payload(emit(OD_RESUMED, state.epoch).value, maintain_kv());
                 return OD_OK;
             case OD_FINISH:
             case OD_ABORT:
@@ -400,7 +456,7 @@ struct od_session {
 
 extern "C" {
 od_bundle_options od_default_bundle_options(void) {
-    return {sizeof(od_bundle_options), nullptr, nullptr, 4096, 99, 4, "gpu:0"};
+    return {sizeof(od_bundle_options), nullptr, nullptr, 4096, 99, 4, "gpu:0", nullptr, nullptr};
 }
 od_session_options od_default_session_options(void) {
     return {sizeof(od_session_options), nullptr, nullptr, 3, 0, 0, 1, 1.0f, 26, 0.8f, 0.8f};
@@ -416,6 +472,8 @@ od_status od_bundle_open(const od_bundle_options* options, od_bundle** out) {
             options->n_threads <= 0 || options->n_gpu_layers < 0) {
             return fail(OD_INVALID_ARGUMENT, "invalid bundle options");
         }
+        const BundleProgress progress{options->progress_cb, options->progress_user_data};
+        progress.report(BundleProgress::Stage::Validating);
         const auto device = std::string_view(options->token2wav_device);
         if (device != "gpu:0" && device != "cpu") return fail(OD_INVALID_ARGUMENT, "unknown Token2Mel device");
         const std::filesystem::path model(options->model_path), voice(options->reference_audio_path);
@@ -425,7 +483,7 @@ od_status od_bundle_open(const od_bundle_options* options, od_bundle** out) {
         config.gpu_layers = options->n_gpu_layers;
         config.n_threads = options->n_threads;
         config.vocoder_device = device;
-        *out = new od_bundle(config);
+        *out = new od_bundle(config, progress);
         return OD_OK;
     });
 }
@@ -480,12 +538,14 @@ od_status od_session_push(od_session* session, uint64_t seq, uint64_t epoch,
             return fail(OD_INVALID_ARGUMENT, "expected one PCM16 unit and supported flags");
         }
         if (session->credit != std::pair{seq, epoch}) return fail(OD_BLOCKED, "missing or stale input credit");
+        const auto admitted_at = Clock::now();
         std::vector<int16_t> owned_pcm(pcm, pcm + frames);
         return session->execute([&] {
-            session->traces[seq] = {.started_at = std::chrono::steady_clock::now(), .epoch = 0};
+            session->traces[seq] = {.started_at = admitted_at, .epoch = 0};
             session->backend->capture(std::move(owned_pcm), {.force_listen = (flags & OD_FORCE_LISTEN) != 0});
             session->credit.reset();
             session->apply(ev::AdmitInput{});
+            if (!session->first_admitted_at) session->first_admitted_at = admitted_at;
             return OD_OK;
         });
     });
@@ -514,6 +574,11 @@ od_status od_session_poll(od_session* session, od_event* out) {
         if (out->kind == OD_AUDIO_PCM) {
             out->pcm = item.pcm.data();
             out->frames = item.pcm.size();
+            auto& summary = session->summary;
+            if (out->frames && session->first_admitted_at && !(summary.present & OD_SUMMARY_FIRST_PCM_MS)) {
+                summary.first_pcm_ms = elapsed_ms(*session->first_admitted_at);
+                summary.present |= OD_SUMMARY_FIRST_PCM_MS;
+            }
         }
         return OD_OK;
     });

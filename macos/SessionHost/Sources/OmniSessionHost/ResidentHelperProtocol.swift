@@ -119,6 +119,12 @@ extension ResidentHelperHost {
         }
     }
 
+    public struct SessionSummaryMetrics: Sendable, Equatable {
+        public let totalUnits, speakUnits, listenUnits, listenWithTailUnits: UInt64?
+        public let droppedTurns, droppedUnits, kvPeakUsed: UInt64?
+        public let firstPcmMs, decisionP50Ms, decisionP95Ms, unitTotalP50Ms, unitTotalP95Ms: Double?
+    }
+
     public enum PipelineStage: String, Sendable, Equatable {
         case encode
         case llm
@@ -134,10 +140,11 @@ extension ResidentHelperHost {
 
     public enum ControlEvent: Sendable, Equatable {
         case hello(captureRate: Int, playbackRate: Int)
-        case bundleLoading(stage: String)
+        case bundleLoading(stage: String, progress: Double?)
         case bundleReady(footprintBytes: UInt64?)
-        case bundleUnloaded
-        case sessionReady(generation: UInt64, sessionId: String, epoch: UInt64, kv: KvTelemetry?)
+        case bundleUnloaded(footprintBytes: UInt64?)
+        case status(bundleLoaded: Bool, sessionActive: Bool, generation: UInt64, footprintBytes: UInt64?)
+        case sessionReady(generation: UInt64, sessionId: String, epoch: UInt64, kv: KvTelemetry?, footprintBytes: UInt64?)
         case inputCredit(generation: UInt64, sessionId: String, epoch: UInt64, nextUnitSeq: UInt64, prefetch: Bool)
         case inputIdle(generation: UInt64, sessionId: String, epoch: UInt64, nextUnitSeq: UInt64)
         case stage(generation: UInt64, sessionId: String, epoch: UInt64, unitSeq: UInt64, stage: PipelineStage)
@@ -151,35 +158,46 @@ extension ResidentHelperHost {
             kv: KvTelemetry?,
             metrics: UnitMetrics?
         )
-        case unitMetrics(generation: UInt64, sessionId: String, epoch: UInt64, unitSeq: UInt64, metrics: UnitMetrics)
+        case unitMetrics(
+            generation: UInt64, sessionId: String, epoch: UInt64, unitSeq: UInt64, metrics: UnitMetrics, footprintBytes: UInt64?
+        )
         case interrupted(generation: UInt64, sessionId: String, epoch: UInt64)
         case forceListenChanged(generation: UInt64, sessionId: String, epoch: UInt64, enabled: Bool)
         case runtimeParamsUpdated(generation: UInt64, listenProbScale: Double)
         case suspended(generation: UInt64, sessionId: String, epoch: UInt64, kv: KvTelemetry?)
-        case resumed(generation: UInt64, sessionId: String, epoch: UInt64, kv: KvTelemetry?)
-        case closed(generation: UInt64, sessionId: String, epoch: UInt64, admitted: UInt64, committed: UInt64, aborted: Bool)
+        case resumed(generation: UInt64, sessionId: String, epoch: UInt64, kv: KvTelemetry?, footprintBytes: UInt64?)
+        case closed(
+            generation: UInt64, sessionId: String, epoch: UInt64, admitted: UInt64, committed: UInt64, aborted: Bool,
+            summaryMetrics: SessionSummaryMetrics?, footprintBytes: UInt64?
+        )
         case faulted(generation: UInt64?, sessionId: String?, epoch: UInt64?, life: String, reason: String)
         case rejected(generation: UInt64?, op: String, reason: String)
         case bye
 
         public static func parse(_ dict: [String: Any]) -> ControlEvent? {
             guard jsonInt(dict["v"]) == 1, let kind = dict["event"] as? String else { return nil }
+            let footprint = jsonUInt64(dict["footprint_bytes"])
             switch kind {
             case "hello":
                 guard let cap = jsonInt(dict["capture_rate"]), let play = jsonInt(dict["playback_rate"]) else { return nil }
                 return .hello(captureRate: cap, playbackRate: play)
             case "bundle_loading":
                 guard let stage = dict["stage"] as? String else { return nil }
-                return .bundleLoading(stage: stage)
+                let progress = jsonDouble(dict["progress"]).flatMap { (0...1).contains($0) ? $0 : nil }
+                return .bundleLoading(stage: stage, progress: progress)
             case "bundle_ready":
-                return .bundleReady(footprintBytes: jsonUInt64(dict["footprint_bytes"]))
+                return .bundleReady(footprintBytes: footprint)
             case "bundle_unloaded":
-                return .bundleUnloaded
+                return .bundleUnloaded(footprintBytes: footprint)
+            case "status":
+                guard let loaded = jsonBool(dict["bundle_loaded"]), let active = jsonBool(dict["session_active"]),
+                      let gen = jsonUInt64(dict["generation"]) else { return nil }
+                return .status(bundleLoaded: loaded, sessionActive: active, generation: gen, footprintBytes: footprint)
             case "session_ready":
                 guard let gen = jsonUInt64(dict["generation"]),
                       let sid = dict["session_id"] as? String,
                       let epoch = jsonUInt64(dict["epoch"]) else { return nil }
-                return .sessionReady(generation: gen, sessionId: sid, epoch: epoch, kv: parseKv(dict["kv"]))
+                return .sessionReady(generation: gen, sessionId: sid, epoch: epoch, kv: parseKv(dict["kv"]), footprintBytes: footprint)
             case "input_credit":
                 guard let gen = jsonUInt64(dict["generation"]),
                       let sid = dict["session_id"] as? String,
@@ -220,7 +238,7 @@ extension ResidentHelperHost {
                       let epoch = jsonUInt64(dict["epoch"]),
                       let seq = jsonUInt64(dict["unit_seq"]),
                       let metrics = parseMetrics(dict["metrics"]) else { return nil }
-                return .unitMetrics(generation: gen, sessionId: sid, epoch: epoch, unitSeq: seq, metrics: metrics)
+                return .unitMetrics(generation: gen, sessionId: sid, epoch: epoch, unitSeq: seq, metrics: metrics, footprintBytes: footprint)
             case "interrupted":
                 guard let gen = jsonUInt64(dict["generation"]),
                       let sid = dict["session_id"] as? String,
@@ -245,7 +263,7 @@ extension ResidentHelperHost {
                 guard let gen = jsonUInt64(dict["generation"]),
                       let sid = dict["session_id"] as? String,
                       let epoch = jsonUInt64(dict["epoch"]) else { return nil }
-                return .resumed(generation: gen, sessionId: sid, epoch: epoch, kv: parseKv(dict["kv"]))
+                return .resumed(generation: gen, sessionId: sid, epoch: epoch, kv: parseKv(dict["kv"]), footprintBytes: footprint)
             case "closed":
                 guard let gen = jsonUInt64(dict["generation"]),
                       let sid = dict["session_id"] as? String,
@@ -255,7 +273,8 @@ extension ResidentHelperHost {
                       let aborted = jsonBool(dict["aborted"]) else { return nil }
                 return .closed(
                     generation: gen, sessionId: sid, epoch: epoch,
-                    admitted: admitted, committed: committed, aborted: aborted
+                    admitted: admitted, committed: committed, aborted: aborted,
+                    summaryMetrics: parseSummary(dict["summary_metrics"]), footprintBytes: footprint
                 )
             case "faulted":
                 guard let life = dict["life"] as? String,
@@ -310,6 +329,7 @@ extension ResidentHelperHost {
     }
 
     public func unloadBundle() throws { try send("unload_bundle") }
+    public func getStatus() throws { try send("get_status") }
 
     public func createSession(_ options: SessionOptions) throws {
         var fields: [String: Any] = ["session_id": options.sessionId]
@@ -364,8 +384,7 @@ private func jsonInt(_ value: Any?) -> Int? {
 
 private func jsonUInt64(_ value: Any?) -> UInt64? {
     guard let num = value as? NSNumber, CFGetTypeID(num as CFTypeRef) != CFBooleanGetTypeID() else { return nil }
-    guard num.doubleValue >= 0 else { return nil }
-    return num.uint64Value
+    return num as? UInt64
 }
 
 private func jsonDouble(_ value: Any?) -> Double? {
@@ -399,5 +418,23 @@ private func parseMetrics(_ value: Any?) -> ResidentHelperHost.UnitMetrics? {
         msUnitWall: jsonDouble(dict["ms_unit_wall"]),
         pendingUnits: jsonInt(dict["pending_units"]),
         rtf: jsonDouble(dict["rtf"])
+    )
+}
+
+private func parseSummary(_ value: Any?) -> ResidentHelperHost.SessionSummaryMetrics? {
+    guard let dict = value as? [String: Any] else { return nil }
+    return ResidentHelperHost.SessionSummaryMetrics(
+        totalUnits: jsonUInt64(dict["total_units"]),
+        speakUnits: jsonUInt64(dict["speak_units"]),
+        listenUnits: jsonUInt64(dict["listen_units"]),
+        listenWithTailUnits: jsonUInt64(dict["listen_with_tail_units"]),
+        droppedTurns: jsonUInt64(dict["dropped_turns"]),
+        droppedUnits: jsonUInt64(dict["dropped_units"]),
+        kvPeakUsed: jsonUInt64(dict["kv_peak_used"]),
+        firstPcmMs: jsonDouble(dict["first_pcm_ms"]),
+        decisionP50Ms: jsonDouble(dict["decision_p50_ms"]),
+        decisionP95Ms: jsonDouble(dict["decision_p95_ms"]),
+        unitTotalP50Ms: jsonDouble(dict["unit_total_p50_ms"]),
+        unitTotalP95Ms: jsonDouble(dict["unit_total_p95_ms"])
     )
 }

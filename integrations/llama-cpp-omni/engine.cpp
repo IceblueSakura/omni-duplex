@@ -57,12 +57,14 @@ struct ModelBundle::Impl {
     bool t2w_needs_prompt = false;
 };
 
-ModelBundle::ModelBundle(const BundleConfig& config) : impl_(std::make_shared<Impl>()) {
+ModelBundle::ModelBundle(const BundleConfig& config) : ModelBundle(config, {}) {}
+
+ModelBundle::ModelBundle(const BundleConfig& config, const BundleProgress& progress) : impl_(std::make_shared<Impl>()) {
     if (config.n_ctx <= 0 || config.n_threads <= 0) {
         throw std::invalid_argument("n_ctx and n_threads must be positive");
     }
     impl_->threads = config.n_threads;
-    impl_->context.reset(load_native_bundle(config));
+    impl_->context.reset(load_native_bundle(config, progress));
     auto* ctx = impl_->context.get();
     if (!ctx || !ctx->ctx_tts_llama || !ctx->token2wav_initialized || ctx->use_python_token2wav) {
         throw std::runtime_error("native LLM/APM/TTS/Token2Wav initialization failed; see upstream log");
@@ -81,6 +83,7 @@ ModelBundle::ModelBundle(const BundleConfig& config) : impl_(std::make_shared<Im
     if (audition_n_mmproj_embd(ctx->ctx_audio) != llama_model_n_embd(llama_get_model(ctx->ctx_llama))) {
         throw std::runtime_error("APM projection width does not match the LLM");
     }
+    progress.report(BundleProgress::Stage::WarmingUp, !config.vision_model.empty());
     audition_audio_u8 wav;
     audition_audio_f32* mel = nullptr;
     const bool ok = audition_read_binary_file(config.voice.c_str(), &wav.buf) &&
@@ -388,7 +391,9 @@ Decoded DuplexSession::decode(Encoded& input, bool last_input, UnitFlags flags) 
     return decoded;
 }
 
-std::optional<KvTelemetry> DuplexSession::maintain_kv() {
+std::optional<KvTelemetry> DuplexSession::maintain_kv() { return maintain_kv(nullptr); }
+
+std::optional<KvTelemetry> DuplexSession::maintain_kv(std::optional<KvTelemetry>* before_slide) {
     auto* ctx = impl_->context();
     const auto& window = ctx->sliding_window_config;
     if (window.mode != staged_window_mode) return std::nullopt;
@@ -403,9 +408,11 @@ std::optional<KvTelemetry> DuplexSession::maintain_kv() {
             else ctx->system_preserve_length += tail_n;
             impl_->deferred_tail.clear();
         }
-        if (ctx->n_past > window.high_water_tokens &&
-            (!sliding_window_enforce(ctx) || ctx->n_past > window.low_water_tokens)) {
-            throw std::runtime_error("LLM KV slide did not reach its low watermark");
+        if (ctx->n_past > window.high_water_tokens) {
+            if (before_slide) *before_slide = kv_status();
+            if (!sliding_window_enforce(ctx) || ctx->n_past > window.low_water_tokens) {
+                throw std::runtime_error("LLM KV slide did not reach its low watermark");
+            }
         }
     }
     return kv_status();

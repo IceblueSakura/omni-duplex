@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "omni/duplex.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,8 +13,26 @@
 } } while (0)
 
 typedef int16_t unit[OD_PCM_INPUT_FRAMES];
+static const uint32_t count_fields = OD_SUMMARY_TOTAL_UNITS | OD_SUMMARY_SPEAK_UNITS |
+    OD_SUMMARY_LISTEN_UNITS | OD_SUMMARY_LISTEN_WITH_TAIL_UNITS;
+static const uint32_t kv_fields = OD_SUMMARY_DROPPED_TURNS | OD_SUMMARY_DROPPED_UNITS | OD_SUMMARY_KV_PEAK_USED;
+static const uint32_t timing_fields = OD_SUMMARY_FIRST_PCM_MS | OD_SUMMARY_DECISION_P50_MS | OD_SUMMARY_DECISION_P95_MS |
+    OD_SUMMARY_UNIT_TOTAL_P50_MS | OD_SUMMARY_UNIT_TOTAL_P95_MS;
+static const char* load_stages[] = {"validating", "llm", "tts", "apm", "token2wav", "warming_up"};
+
+static void bundle_progress(const char* stage, float progress, void* data) {
+    size_t* count = data;
+    const size_t stages = sizeof load_stages / sizeof load_stages[0];
+    CHECK(*count < stages && !strcmp(stage, load_stages[*count]));
+    CHECK(isfinite(progress) && progress >= 0 && progress <= 1);
+    CHECK(fabsf(progress - (float)*count / (float)stages) < 0.00001f);
+    printf("bundle_loading %s %.3f\n", stage, progress);
+    ++*count;
+}
+
 typedef struct output {
     uint64_t frames, decisions, unit_metrics;
+    uint64_t by_decision[3], kv_peak;
     char text[8192];
     size_t text_size;
     int nonzero, prefetches, saw_t2w_metrics;
@@ -36,9 +55,12 @@ static od_event receive(od_session* session, od_event_kind target, output* seen)
         if (status == OD_OK) {
             if (event.kind == OD_FAULTED) fprintf(stderr, "session fault: %.*s\n", (int)event.text_size, event.text);
             CHECK(event.kind != OD_FAULTED);
+            if (seen && event.has_kv && (uint64_t)event.kv.used > seen->kv_peak) seen->kv_peak = event.kv.used;
             if (event.kind == OD_DECISION && seen) {
                 const uint32_t req = OD_METRIC_APM | OD_METRIC_LLM_PREFILL | OD_METRIC_LLM_DECODE | OD_METRIC_PENDING;
                 CHECK(event.unit_seq == ++seen->decisions && event.has_kv && event.has_metrics);
+                CHECK(event.decision >= OD_LISTEN && event.decision <= OD_LISTEN_WITH_TAIL);
+                ++seen->by_decision[event.decision];
                 CHECK((event.metrics.present & req) == req);
                 CHECK(!(event.metrics.present & (OD_METRIC_VPM | OD_METRIC_TTS)));
                 CHECK(event.metrics.ms_apm > 0.0 && event.metrics.ms_llm_prefill > 0.0 && event.metrics.ms_llm_decode > 0.0);
@@ -80,7 +102,7 @@ static od_event receive(od_session* session, od_event_kind target, output* seen)
 static output converse(od_session* session, unit* samples, size_t count, int pause) {
     output result = {0};
     CHECK(od_session_command(session, OD_START) == OD_OK);
-    const od_event ready = receive(session, OD_SESSION_READY, NULL);
+    const od_event ready = receive(session, OD_SESSION_READY, &result);
     CHECK(ready.has_kv && ready.kv.used == ready.kv.system_preserved && ready.kv.used > 0);
     od_event credit = receive(session, OD_INPUT_CREDIT, NULL);
     CHECK(od_session_push(session, credit.unit_seq, credit.epoch, samples[0], OD_PCM_INPUT_FRAMES - 1, 0) == OD_INVALID_ARGUMENT);
@@ -104,21 +126,53 @@ static output converse(od_session* session, unit* samples, size_t count, int pau
     const od_event closed = receive(session, OD_CLOSED, &result);
     CHECK(closed.admitted == count && closed.committed == count && !closed.aborted);
     CHECK(result.decisions == count && result.frames > 0 && result.nonzero && result.saw_t2w_metrics);
+    CHECK(closed.has_summary && closed.summary.present == (count_fields | kv_fields | timing_fields));
+    const od_session_summary s = closed.summary;
+    CHECK(s.total_units == count && s.speak_units == result.by_decision[OD_SPEAK] &&
+          s.listen_units == result.by_decision[OD_LISTEN] && s.listen_with_tail_units == result.by_decision[OD_LISTEN_WITH_TAIL]);
+    CHECK(s.kv_peak_used >= result.kv_peak && s.dropped_turns == 0 && s.dropped_units == 0);
+    CHECK(isfinite(s.first_pcm_ms) && s.first_pcm_ms > 0 &&
+          s.decision_p50_ms > 0 && s.decision_p50_ms <= s.decision_p95_ms && isfinite(s.decision_p95_ms) &&
+          s.unit_total_p50_ms > 0 && s.unit_total_p50_ms <= s.unit_total_p95_ms && isfinite(s.unit_total_p95_ms));
+    printf("PASS C ABI summary %s: total=%llu speak=%llu listen=%llu listen_with_tail=%llu kv_peak=%llu "
+           "first_pcm_ms=%.3f decision_p50/p95=%.3f/%.3f unit_total_p50/p95=%.3f/%.3f\n",
+           closed.session_id, (unsigned long long)s.total_units, (unsigned long long)s.speak_units,
+           (unsigned long long)s.listen_units, (unsigned long long)s.listen_with_tail_units,
+           (unsigned long long)s.kv_peak_used, s.first_pcm_ms, s.decision_p50_ms, s.decision_p95_ms,
+           s.unit_total_p50_ms, s.unit_total_p95_ms);
     return result;
 }
 
 int main(int argc, char** argv) {
-    CHECK(argc >= 5);
+    if (argc == 2 && !strcmp(argv[1], "--help")) {
+        puts("Usage: omni_c_api_probe /absolute/model.gguf /absolute/reference.wav UNIT.pcm UNIT.pcm [UNIT.pcm ...]\n"
+             "Each UNIT is one second of 16 kHz mono PCM16LE; use the audio verification fixtures.");
+        return 0;
+    }
+    if (argc < 5) {
+        fputs("Not enough arguments (see --help)\n", stderr);
+        return 1;
+    }
     const size_t count = (size_t)(argc - 3);
     unit* samples = calloc(count, sizeof *samples);
     CHECK(samples);
     for (size_t i = 0; i < count; ++i) read_unit(argv[i+3], samples[i]);
 
     od_bundle_options config = od_default_bundle_options();
-    config.model_path = argv[1];
+    CHECK(!config.progress_cb && !config.progress_user_data);
+    size_t stages_seen = 0;
+    config.progress_cb = bundle_progress;
+    config.progress_user_data = &stages_seen;
+    config.model_path = "relative.gguf";
     config.reference_audio_path = argv[2];
     od_bundle* bundle = NULL;
+    CHECK(od_bundle_open(&config, &bundle) == OD_INVALID_ARGUMENT && !bundle && stages_seen == 1);
+    puts("PASS C ABI: invalid path reports validation only");
+    stages_seen = 0;
+    config.model_path = argv[1];
     CHECK(od_bundle_open(&config, &bundle) == OD_OK && bundle);
+    CHECK(stages_seen == sizeof load_stages / sizeof load_stages[0]);
+    puts("PASS C ABI: ordered bundle loading stages");
 
     od_session_options options = od_default_session_options();
     options.session_id = "first";
@@ -178,9 +232,12 @@ int main(int argc, char** argv) {
     CHECK(od_session_command(abort_session, OD_ABORT) == OD_OK);
     od_event closed = receive(abort_session, OD_CLOSED, NULL);
     CHECK(closed.aborted && closed.admitted == 1 && closed.committed == 0);
+    CHECK(closed.has_summary && closed.summary.present == (count_fields | kv_fields));
+    CHECK(closed.summary.total_units == 1 && closed.summary.speak_units == 0 && closed.summary.listen_units == 0 &&
+          closed.summary.listen_with_tail_units == 0 && closed.summary.kv_peak_used > 0);
     CHECK(od_session_destroy(abort_session) == OD_OK);
     CHECK(od_bundle_destroy(bundle) == OD_OK);
     free(samples);
-    puts("PASS C ABI: abort settled admitted input without pretending to run Encode");
+    puts("PASS C ABI: aborted/zero-PCM session omitted first_pcm_ms and all unsampled latencies");
     return 0;
 }

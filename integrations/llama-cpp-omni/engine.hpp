@@ -9,6 +9,14 @@
 
 namespace omni::staged {
 
+struct BundleProgress {
+    enum class Stage { Validating, Llm, Tts, Apm, Vpm, Token2Wav, WarmingUp };
+    void (*callback)(const char*, float, void*) = nullptr;
+    void* user_data = nullptr;
+
+    void report(Stage stage, bool vision = false) const noexcept;
+};
+
 struct BundleConfig {
     std::string model;
     std::string audio_model;
@@ -98,6 +106,7 @@ inline constexpr float max_sampling_temperature = 2.0f;
 class ModelBundle {
 public:
     explicit ModelBundle(const BundleConfig& config);
+    ModelBundle(const BundleConfig& config, const BundleProgress& progress);
     ~ModelBundle();
     ModelBundle(const ModelBundle&) = delete;
     ModelBundle& operator=(const ModelBundle&) = delete;
@@ -125,6 +134,7 @@ public:
     // Owner-thread checkpoint: call after LLM retires, while Active and before
     // dispatching another LLM write. On resume, service it before new LLM work.
     std::optional<KvTelemetry> maintain_kv();
+    std::optional<KvTelemetry> maintain_kv(std::optional<KvTelemetry>* before_slide);
     std::optional<KvTelemetry> kv_status() const; // only without an LLM writer
     Tokens synthesize(Decoded& input);
     Pcm waveform(const Tokens& input, std::atomic_bool* vocoder_started);

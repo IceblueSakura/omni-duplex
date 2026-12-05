@@ -20,6 +20,11 @@ typedef enum od_status {
     OD_OK, OD_AGAIN, OD_INVALID_ARGUMENT, OD_BLOCKED, OD_WRONG_THREAD, OD_ERROR, OD_QUARANTINED
 } od_status;
 
+/* Synchronous on the opening thread. Progress is the fraction of load stages
+ * completed at this stage's entry, not an estimate of bytes or time left.
+ * The stage string is borrowed for the duration of the callback. */
+typedef void (*od_bundle_progress_cb)(const char* stage, float progress, void* user_data);
+
 typedef struct od_bundle_options {
     size_t struct_size;
     /* Absolute LLM and reference WAV paths; other GGUFs in the standard layout. */
@@ -30,6 +35,8 @@ typedef struct od_bundle_options {
     int32_t n_threads;
     /* Token2Mel device. The locked macOS backend defaults its vocoder to CPU. */
     const char* token2wav_device;
+    od_bundle_progress_cb progress_cb;
+    void* progress_user_data;
 } od_bundle_options;
 
 typedef struct od_session_options {
@@ -77,6 +84,29 @@ typedef struct od_unit_metrics {
     double rtf;
 } od_unit_metrics;
 
+typedef enum od_summary_flags {
+    OD_SUMMARY_TOTAL_UNITS            = 1u << 0,
+    OD_SUMMARY_SPEAK_UNITS            = 1u << 1,
+    OD_SUMMARY_LISTEN_UNITS           = 1u << 2,
+    OD_SUMMARY_LISTEN_WITH_TAIL_UNITS = 1u << 3,
+    OD_SUMMARY_DROPPED_TURNS          = 1u << 4,
+    OD_SUMMARY_DROPPED_UNITS          = 1u << 5,
+    OD_SUMMARY_KV_PEAK_USED           = 1u << 6,
+    OD_SUMMARY_FIRST_PCM_MS           = 1u << 7,
+    OD_SUMMARY_DECISION_P50_MS        = 1u << 8,
+    OD_SUMMARY_DECISION_P95_MS        = 1u << 9,
+    OD_SUMMARY_UNIT_TOTAL_P50_MS      = 1u << 10,
+    OD_SUMMARY_UNIT_TOTAL_P95_MS      = 1u << 11
+} od_summary_flags;
+
+typedef struct od_session_summary {
+    uint32_t present;
+    uint64_t total_units; /* admitted inputs; may exceed the number of decisions */
+    uint64_t speak_units, listen_units, listen_with_tail_units;
+    uint64_t dropped_turns, dropped_units, kv_peak_used;
+    double first_pcm_ms, decision_p50_ms, decision_p95_ms, unit_total_p50_ms, unit_total_p95_ms;
+} od_session_summary;
+
 typedef enum od_stage { OD_ENCODE, OD_LLM, OD_TTS, OD_TOKEN2WAV } od_stage;
 typedef enum od_decision { OD_LISTEN, OD_SPEAK, OD_LISTEN_WITH_TAIL } od_decision;
 
@@ -105,6 +135,8 @@ typedef struct od_event {
     od_status fault;              /* OD_FAULTED: OD_ERROR or OD_QUARANTINED */
     int32_t has_metrics;
     od_unit_metrics metrics;
+    int32_t has_summary;          /* OD_CLOSED: fields selected by summary.present */
+    od_session_summary summary;
 } od_event;
 
 od_bundle_options od_default_bundle_options(void);

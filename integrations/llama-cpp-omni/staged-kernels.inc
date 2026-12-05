@@ -1,7 +1,25 @@
 // Appended to the pinned source overlay to reach private synchronous kernels.
 #include "vocoder_start.hpp"
 
+omni_context* omni_init(common_params* params, int media_type, bool use_tts, std::string tts_bin_dir,
+                        int tts_gpu_layers, const std::string& token2wav_device, bool duplex_mode,
+                        llama_model* existing_model, llama_context* existing_ctx, const std::string& base_output_dir) {
+    return omni_init_staged(params, media_type, use_tts, std::move(tts_bin_dir), tts_gpu_layers,
+                            token2wav_device, duplex_mode, existing_model, existing_ctx, base_output_dir, {});
+}
+
 namespace omni::staged {
+
+void BundleProgress::report(Stage stage, bool vision) const noexcept {
+    if (!callback) return;
+    constexpr const char* stages[]{"validating", "llm", "tts", "apm", "vpm", "token2wav", "warming_up"};
+    const auto index = static_cast<int>(stage);
+    const int skipped = !vision && stage > Stage::Vpm ? 1 : 0;
+    const float progress = static_cast<float>(index - skipped) / (vision ? 7 : 6);
+    // The callback is an observer, not part of initialization or its error path.
+    try { callback(stages[index], progress, user_data); }
+    catch (...) {} // never propagate a C++ callback exception through the C ABI
+}
 
 thread_local std::atomic_bool* cpu_vocoder_active = nullptr;
 thread_local Token2WavTimings* t2w_timings = nullptr;
@@ -20,7 +38,7 @@ void apply_llm_temperature(omni_context* ctx, float temp) {
 }
 } // namespace
 
-omni_context* load_native_bundle(const BundleConfig& config) {
+omni_context* load_native_bundle(const BundleConfig& config, const BundleProgress& progress) {
     static std::once_flag init;
     std::call_once(init, common_init);
     auto params = std::make_unique<common_params>();
@@ -33,10 +51,10 @@ omni_context* load_native_bundle(const BundleConfig& config) {
     params->n_gpu_layers = config.gpu_layers;
     params->sampling.seed = 42;
     params->cpuparams.n_threads = config.n_threads;
-    auto* ctx = omni_init(params.get(), config.vision_model.empty() ? 1 : 2, /*use_tts=*/true,
-                          std::filesystem::path(config.tts_model).parent_path().string(),
-                          /*tts_gpu_layers=*/-1, config.vocoder_device, /*duplex_mode=*/true,
-                          nullptr, nullptr, "");
+    auto* ctx = omni_init_staged(params.get(), config.vision_model.empty() ? 1 : 2, /*use_tts=*/true,
+                                 std::filesystem::path(config.tts_model).parent_path().string(),
+                                 /*tts_gpu_layers=*/-1, config.vocoder_device, /*duplex_mode=*/true,
+                                 nullptr, nullptr, "", progress);
     if (!ctx) return nullptr;
     params.release(); // lifetime is tied to the loaded native context
     ctx->async = false;

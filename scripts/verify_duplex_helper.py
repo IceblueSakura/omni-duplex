@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import math
 from pathlib import Path
 import struct
 import sys
@@ -14,6 +15,8 @@ from verify_native_audio import require
 
 PREFIX = struct.Struct('<QQQI')
 LIMIT = 1024 * 1024
+LOAD_STAGES = ('validating', 'llm', 'tts', 'apm', 'token2wav', 'warming_up')
+FOOTPRINT_EVENTS = {'bundle_ready', 'session_ready', 'unit_metrics', 'resumed', 'closed', 'bundle_unloaded', 'status'}
 
 
 def packet(kind, data):
@@ -30,9 +33,9 @@ class Helper:
         self.proc.stdin.write(packet(1, body))
         await self.proc.stdin.drain()
 
-    async def input_pcm(self, credit, pcm, generation=None):
+    async def input_pcm(self, credit, pcm, generation=None, flags=0):
         body = PREFIX.pack(generation if generation is not None else credit['generation'],
-                           credit['next_unit_seq'], credit['epoch'], 0) + pcm
+                           credit['next_unit_seq'], credit['epoch'], flags) + pcm
         frame = packet(2, body)
         # Exercise partial header/payload transport, not a read=frame assumption.
         for piece in (frame[:2], frame[2:3001], frame[3001:]):
@@ -57,9 +60,22 @@ class Helper:
                                  frames=len(pcm) // 2, nonzero=any(pcm), final=bool(final))
                 self.seen.append(event)
                 self.evidence.write(json.dumps(event, ensure_ascii=False) + '\n')
+                if event['event'] in FOOTPRINT_EVENTS:
+                    if sys.platform == 'darwin':
+                        footprint = event.get('footprint_bytes')
+                        require(type(footprint) is int and footprint > 0, f'missing macOS footprint: {event}')
+                    else:
+                        require('footprint_bytes' not in event, f'unexpected non-macOS footprint: {event}')
                 if event['event'] == wanted:
                     return event
                 require(event['event'] not in ('faulted', 'rejected', 'closed', 'bye'), f'waiting for {wanted}: {event}')
+
+    async def status(self, *, loaded, active, generation):
+        await self.send('get_status')
+        status = await self.receive('status')
+        require(status.get('bundle_loaded') is loaded and status.get('session_active') is active
+                and type(status.get('generation')) is int and status['generation'] == generation, f'bad status: {status}')
+        return status
 
     async def converse(self, label, inputs, *, old_generation=None, pause=False):
         start = time.monotonic()
@@ -69,6 +85,7 @@ class Helper:
         generation = ready['generation']
         require(ready['session_id'] == label and ready['kv']['kv_used'] == ready['kv']['kv_system_preserved'], 'bad ready')
         credit = await self.receive('input_credit')
+        await self.status(loaded=True, active=True, generation=generation)
         if old_generation is not None:
             await self.input_pcm(credit, inputs[0], generation=old_generation)
             rejected = await self.receive('rejected')
@@ -77,6 +94,7 @@ class Helper:
             await self.send('suspend', generation=generation)
             suspended = await self.receive('suspended')
             require(suspended['epoch'] == credit['epoch'] + 1 and suspended['kv'] == ready['kv'], 'pause changed KV')
+            await self.status(loaded=True, active=True, generation=generation)
             await self.input_pcm(credit, inputs[0])
             require((await self.receive('rejected'))['op'] == 'push_unit', 'stale credit accepted')
             await self.send('resume', generation=generation)
@@ -114,9 +132,58 @@ class Helper:
             for e in unit_metrics_events
         ), 'missing speaking unit_metrics payload')
         require(any(e['nonzero'] for e in audio) and all(e['epoch'] == credit['epoch'] for e in audio), 'no fresh audible PCM')
+        summary = closed['summary_metrics']
+        require(summary['total_units'] == len(inputs) and all(
+            summary[f'{kind}_units'] == sum(e[1] == kind for e in decisions)
+            for kind in ('speak', 'listen', 'listen_with_tail')
+        ), f'bad summary counts: {summary}')
+        kv_samples = [e['kv'] for e in events if 'kv' in e]
+        require(summary['kv_peak_used'] >= max(kv['kv_used'] for kv in kv_samples)
+                and all(summary[k] == kv_samples[-1][k] for k in ('dropped_turns', 'dropped_units')),
+                f'bad KV summary: {summary}')
+        require(math.isfinite(summary['first_pcm_ms']) and summary['first_pcm_ms'] > 0
+                and 0 < summary['decision_p50_ms'] <= summary['decision_p95_ms'] < math.inf,
+                f'bad first PCM or decision timing: {summary}')
+        wall_samples = sorted(e['metrics']['ms_unit_wall'] for e in decision_events + unit_metrics_events
+                              if 'ms_unit_wall' in e['metrics'])
+        for pct in (50, 95):
+            require(summary[f'unit_total_p{pct}_ms'] == wall_samples[math.ceil(len(wall_samples) * pct / 100) - 1],
+                    f'P{pct} unit_total disagrees with per-unit samples: {summary}')
         frames = sum(e['frames'] for e in audio)
         print(f'PASS {label}: generation={generation} ready_ms={ready_ms:.1f}, {frames} PCM frames', flush=True)
         return generation, decisions, frames
+
+    async def abort_after_listen(self, inputs):
+        # The low watermarks used by the native audio verifier force a real KV
+        # slide. The decision only exposes the post-slide snapshot.
+        await self.send('create_session', session_id='abort-no-pcm', kv_high_water=120, kv_low_water=100)
+        ready = await self.receive('session_ready')
+        decisions = []
+        for pcm in inputs:
+            credit = await self.receive('input_credit')
+            await self.input_pcm(credit, pcm, flags=1)
+            decision = await self.receive('decision')
+            require(decision['decision'] == 'listen', f'expected forced Listen: {decision}')
+            decisions.append(decision)
+        await self.send('abort', generation=ready['generation'])
+        closed = await self.receive('closed')
+        summary = closed['summary_metrics']
+        require(closed['aborted'] and closed['admitted'] == closed['committed'] == len(inputs)
+                and summary['total_units'] == summary['listen_units'] == len(inputs)
+                and summary['speak_units'] == summary['listen_with_tail_units'] == 0
+                and 'first_pcm_ms' not in summary
+                and not any(e['event'] == 'audio_pcm' and e['generation'] == ready['generation'] for e in self.seen),
+                f'bad zero-PCM abort summary: {closed}')
+        require(summary['dropped_turns'] == 0 and summary['dropped_units'] == decisions[-1]['kv']['dropped_units'] > 0
+                and summary['kv_peak_used'] > 120 >= max(e['kv']['kv_used'] for e in decisions), f'bad pre-slide KV peak: {summary}')
+        walls = sorted(e['metrics']['ms_unit_wall'] for e in decisions)
+        for pct in (50, 95):
+            wall = walls[math.ceil(len(walls) * pct / 100) - 1]
+            require(wall > 0 and summary[f'decision_p{pct}_ms'] == summary[f'unit_total_p{pct}_ms'] == wall,
+                    f'bad Listen summary percentiles: {summary}')
+        print(f"PASS aborted Listen: dropped_units={summary['dropped_units']} kv_peak={summary['kv_peak_used']}, "
+              'measured decision/unit time retained, first_pcm_ms omitted', flush=True)
+        return ready['generation']
 
 
 def fixtures(assets):
@@ -143,10 +210,19 @@ async def run(args):
         try:
             hello = await client.receive('hello')
             require((hello['capture_rate'], hello['playback_rate']) == (16000, 24000), 'wrong PCM formats')
+            cold = await client.status(loaded=False, active=False, generation=0)
             await client.send('load_bundle', model_path=str(args.model),
                               reference_audio_path=str(assets / 'default_ref_audio/default_ref_audio.wav'))
             loaded = await client.receive('bundle_ready')
-            require(loaded['footprint_bytes'] > 0, 'missing Helper footprint')
+            progress = [e for e in client.seen if e['event'] == 'bundle_loading']
+            require(tuple(e['stage'] for e in progress) == LOAD_STAGES and all(
+                type(e.get('progress')) in (int, float) and math.isclose(e['progress'], i / len(LOAD_STAGES), abs_tol=1e-6)
+                for i, e in enumerate(progress)
+            ), f'bad bundle loading progress: {progress}')
+            print(f'PASS bundle_loading: {" -> ".join(LOAD_STAGES)}', flush=True)
+            loaded_status = await client.status(loaded=True, active=False, generation=0)
+            if sys.platform == 'darwin':
+                require(loaded_status['footprint_bytes'] > cold['footprint_bytes'], 'model load did not change status footprint')
             inputs = fixtures(assets)
             await client.send('create_session', session_id='bad-tuning', llm_temperature=-1.0)
             bad = await client.receive('rejected')
@@ -154,7 +230,17 @@ async def run(args):
             generation, decisions, frames = await client.converse('first', inputs, pause=True)
             next_gen, next_decisions, next_frames = await client.converse('second', inputs, old_generation=generation)
             require(next_gen > generation and decisions == next_decisions and frames == next_frames, 'bundle reuse changed output')
-            require(sum(e['event'] == 'bundle_loading' for e in client.seen) == 1, 'reloaded bundle')
+            await client.status(loaded=True, active=False, generation=next_gen)
+            last_gen = await client.abort_after_listen(inputs)
+            require(sum(e['event'] == 'bundle_loading' for e in client.seen) == len(LOAD_STAGES), 'reloaded bundle')
+            await client.send('unload_bundle')
+            unloaded = await client.receive('bundle_unloaded')
+            await client.status(loaded=False, active=False, generation=last_gen)
+            if sys.platform == 'darwin':
+                print(f"PASS status and dynamic phys_footprint: cold={cold['footprint_bytes']} "
+                      f"loaded={loaded['footprint_bytes']} unloaded={unloaded['footprint_bytes']} bytes", flush=True)
+            else:
+                print('PASS status: footprint omitted on non-macOS', flush=True)
             await client.send('shutdown')
             await client.receive('bye')
             require(await asyncio.wait_for(proc.wait(), 5) == 0, 'Helper did not exit after shutdown')

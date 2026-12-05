@@ -33,6 +33,9 @@ public:
 
     bool open_turn() const { return session_.open_turn(epoch_); }
     std::optional<KvTelemetry> maintain_kv() { return session_.maintain_kv(); }
+    std::optional<KvTelemetry> maintain_kv(std::optional<KvTelemetry>* before_slide) {
+        return session_.maintain_kv(before_slide);
+    }
     std::optional<KvTelemetry> kv_status() const { return session_.kv_status(); }
     bool forcing_listen() const { return force_listen_; }
     void set_force_listen(bool enabled) { force_listen_ = enabled; }

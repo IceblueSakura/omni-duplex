@@ -54,7 +54,7 @@ struct TokenEmbCache {
 
 // Narrow, synchronous entry points to the pinned kernels. The caller fences
 // llama work before reporting completion to Runtime.
-omni_context* load_native_bundle(const BundleConfig&);
+omni_context* load_native_bundle(const BundleConfig&, const BundleProgress&);
 void free_native_bundle(omni_context*);
 void clear_native_session(omni_context*);
 void configure_native_session(omni_context*, const SessionConfig&);

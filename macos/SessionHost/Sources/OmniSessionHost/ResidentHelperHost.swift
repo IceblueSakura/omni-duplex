@@ -96,8 +96,9 @@ import Foundation
         body["v"] = 1
         body["op"] = op
         body["generation"] = nil
-        let next: Phase
+        let next: Phase?
         switch (op, c.phase) {
+        case ("get_status", _) where c.phase != .stopping: next = nil
         case ("load_bundle", .idle) where !c.loaded: next = .loading
         case ("unload_bundle", .idle) where c.loaded: next = .unloading
         case ("create_session", .idle) where c.loaded: next = .creating
@@ -109,10 +110,11 @@ import Foundation
              ("update_runtime_params", .active): next = .active
         default: throw Failure.invalidState
         }
-        if let generation = c.generation { body["generation"] = generation }
+        if next != nil, let generation = c.generation { body["generation"] = generation }
         let payload = try JSONSerialization.data(withJSONObject: body)
         guard payload.count <= 65536 else { throw Failure.invalidFrame }
         enqueue(c, type: 1, payload: payload)
+        guard let next else { return } // status does not mutate phase, credit or deadline
         c.phase = next
         switch next {
         case .loading, .creating, .unloading, .resuming, .stopping: arm(c, "command_timeout")
@@ -260,7 +262,7 @@ import Foundation
             else { c.phase = .idle; c.generation = nil; c.credit = nil; c.deadline?.cancel() }
         case "rejected":
             if [.loading, .unloading, .creating].contains(c.phase) { c.phase = .idle; c.deadline?.cancel() }
-        case "runtime_params", "force_listen", "unit_metrics": break
+        case "runtime_params", "force_listen", "unit_metrics", "status": break
         case "bye" where c.phase == .stopping: c.bye = true
         default: force(c, "unexpected_helper_event"); return
         }

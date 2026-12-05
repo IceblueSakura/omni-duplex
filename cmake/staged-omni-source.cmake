@@ -24,6 +24,28 @@ string(SUBSTRING "${original}" 0 ${begin} head)
 string(SUBSTRING "${original}" ${begin} ${length} generator)
 string(SUBSTRING "${original}" ${end} -1 tail)
 
+# Retain omni_init's public entry point (wrapped in staged-kernels.inc) and
+# report only phases reached in the pinned loader's actual control flow.
+omni_replace_required(head [=[struct omni_context * omni_init(struct common_params * params, int media_type, bool use_tts, std::string tts_bin_dir,
+                                int tts_gpu_layers, const std::string & token2wav_device, bool duplex_mode,
+                                llama_model * existing_model, llama_context * existing_ctx,
+                                const std::string & base_output_dir) {]=] [=[static omni_context * omni_init_staged(common_params * params, int media_type, bool use_tts, std::string tts_bin_dir,
+                                int tts_gpu_layers, const std::string & token2wav_device, bool duplex_mode,
+                                llama_model * existing_model, llama_context * existing_ctx,
+                                const std::string & base_output_dir, const omni::staged::BundleProgress& progress) {
+    using LoadStage = omni::staged::BundleProgress::Stage;
+    const bool has_vision = media_type == 2;]=])
+omni_replace_required(head "        model = llama_init(params, params->model.path);"
+    "        progress.report(LoadStage::Llm, has_vision);\n        model = llama_init(params, params->model.path);")
+omni_replace_required(head "        llama_model * tts_model = llama_init_tts(params, params->tts_model, tts_gpu_layers);"
+    "        progress.report(LoadStage::Tts, has_vision);\n        llama_model * tts_model = llama_init_tts(params, params->tts_model, tts_gpu_layers);")
+omni_replace_required(head "    ctx_omni->ctx_audio = audition_init(params->apm_model.c_str(),"
+    "    progress.report(LoadStage::Apm, has_vision);\n    ctx_omni->ctx_audio = audition_init(params->apm_model.c_str(),")
+omni_replace_required(head "        auto * ctx_vision = vision_init(vision_path,"
+    "        progress.report(LoadStage::Vpm, has_vision);\n        auto * ctx_vision = vision_init(vision_path,")
+omni_replace_required(head "        if (all_files_exist && !skip_cpp_token2wav) {"
+    "        if (all_files_exist && !skip_cpp_token2wav) {\n            progress.report(LoadStage::Token2Wav, has_vision);")
+
 omni_replace_required(head "static void kv_cache_slide_window(struct omni_context* ctx_omni, common_params* params, int chunk_size) {"
     "static void kv_cache_slide_window(struct omni_context* ctx_omni, common_params* params, int chunk_size) {\n    if (ctx_omni->sliding_window_config.mode == omni::staged::staged_window_mode) return;")
 omni_replace_required(head "const bool turn_mode = (cfg.mode == \"turn\");"

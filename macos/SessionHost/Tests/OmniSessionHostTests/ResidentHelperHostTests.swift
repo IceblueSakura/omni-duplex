@@ -70,6 +70,7 @@ final class ResidentHelperHostTests: XCTestCase {
             epoch = 1
             admitted = 0
             sid = ''
+            loaded = False
             while True:
                 fr = next_frame()
                 if fr is None:
@@ -85,7 +86,7 @@ final class ResidentHelperHostTests: XCTestCase {
                     send_ctrl('decision', generation=g, session_id=sid, unit_seq=seq, epoch=ep, decision='speak', text='ok',
                               metrics={'ms_apm': 12.5, 'ms_llm_prefill': 18.0, 'ms_llm_decode': 42.0, 'pending_units': 1})
                     send_audio(g, seq, ep, True, [1234, -1234, 567, -567])
-                    send_ctrl('unit_metrics', generation=g, session_id=sid, unit_seq=seq, epoch=ep,
+                    send_ctrl('unit_metrics', generation=g, session_id=sid, unit_seq=seq, epoch=ep, footprint_bytes=125000,
                               metrics={'ms_apm': 12.5, 'ms_llm_prefill': 18.0, 'ms_llm_decode': 42.0,
                                        'ms_tts': 95.5, 'ms_t2w_mel': 80.2, 'ms_t2w_vocoder': 65.1,
                                        'ms_unit_wall': 320.0, 'pending_units': 0, 'rtf': 0.32})
@@ -94,11 +95,18 @@ final class ResidentHelperHostTests: XCTestCase {
 
                 req = json.loads(body.decode('utf-8'))
                 op = req['op']
-                if op == 'load_bundle':
-                    send_ctrl('bundle_loading', stage='mapping')
+                if op == 'get_status':
+                    assert 'generation' not in req
+                    send_ctrl('status', bundle_loaded=loaded, session_active=bool(sid), generation=gen,
+                              footprint_bytes=124500 if sid else 22456)
+                elif op == 'load_bundle':
+                    send_ctrl('bundle_loading', stage='validating', progress=0.0)
                     if MODE == 'hang_load':
                         time.sleep(5.0)
                         sys.exit(1)
+                    send_ctrl('bundle_loading', stage='llm', progress=0.25)
+                    send_ctrl('bundle_loading', stage='warming_up')
+                    loaded = True
                     send_ctrl('bundle_ready', footprint_bytes=123456)
                 elif op == 'create_session':
                     gen += 1
@@ -108,7 +116,7 @@ final class ResidentHelperHostTests: XCTestCase {
                     text_prompt = req.get('system_prompt', '')
                     if MODE == 'echo_tuning':
                         text_prompt = f"{req.get('llm_temperature')}:{req.get('tts_temperature')}:{req.get('max_new_speak_tokens_per_chunk')}:{req.get('listen_prob_scale')}"
-                    send_ctrl('session_ready', generation=gen, session_id=sid, epoch=epoch,
+                    send_ctrl('session_ready', generation=gen, session_id=sid, epoch=epoch, footprint_bytes=124000,
                               kv={'kv_used': 80, 'kv_capacity': 4096, 'kv_system_preserved': 80, 'dropped_turns': 0, 'dropped_units': 0})
                     if MODE == 'prefetch_idle':
                         send_ctrl('input_credit', generation=gen, session_id=sid,
@@ -136,14 +144,20 @@ final class ResidentHelperHostTests: XCTestCase {
                     epoch += 1
                     send_ctrl('suspended', generation=gen, session_id='s', epoch=epoch)
                 elif op == 'resume':
-                    send_ctrl('resumed', generation=gen, session_id='s', epoch=epoch)
-                    send_ctrl('input_credit', generation=gen, session_id='s',
+                    send_ctrl('resumed', generation=gen, session_id=sid, epoch=epoch, footprint_bytes=124100)
+                    send_ctrl('input_credit', generation=gen, session_id=sid,
                               next_unit_seq=admitted + 1, epoch=epoch, prefetch=False)
                 elif op == 'finish':
                     send_ctrl('closed', generation=gen, session_id=sid, epoch=epoch,
-                              admitted=admitted, committed=admitted, aborted=False)
+                              admitted=admitted, committed=admitted, aborted=False, footprint_bytes=123600,
+                              summary_metrics={'total_units': admitted, 'speak_units': admitted, 'listen_units': 0,
+                                               'listen_with_tail_units': 0, 'dropped_turns': 0, 'dropped_units': 0,
+                                               'kv_peak_used': 120, 'first_pcm_ms': 360.0, 'decision_p50_ms': 72.5,
+                                               'decision_p95_ms': 72.5, 'unit_total_p50_ms': 320.0, 'unit_total_p95_ms': 320.0})
+                    sid = ''
                 elif op == 'unload_bundle':
-                    send_ctrl('bundle_unloaded')
+                    loaded = False
+                    send_ctrl('bundle_unloaded', footprint_bytes=25000)
                 elif op == 'shutdown':
                     send_ctrl('bye')
                     sys.exit(0)
@@ -409,6 +423,7 @@ final class ResidentHelperHostTests: XCTestCase {
     }
 
     func testTypedSessionOptionsAndMetricsDecoding() async throws {
+        typealias Control = ResidentHelperHost.ControlEvent
         let exe = try makeMockHelper(mode: "normal")
         let host: ResidentHelperHost
         var cursor: AsyncStream<ResidentHelperHost.Event>.Iterator
@@ -418,12 +433,23 @@ final class ResidentHelperHostTests: XCTestCase {
         try host.launch(executable: exe, log: FileHandle.nullDevice, operationTimeout: 5)
         _ = try await waitControl("hello", &cursor)
 
+        try host.getStatus()
+        let initialStatus = try await waitControl("status", &cursor)
+        XCTAssertEqual(Control.parse(initialStatus), .status(bundleLoaded: false, sessionActive: false, generation: 0, footprintBytes: 22456))
+
         try host.loadBundle(
             modelPath: URL(fileURLWithPath: "/tmp/m.gguf"),
             referenceAudio: URL(fileURLWithPath: "/tmp/r.wav"),
             options: ResidentHelperHost.BundleLoadOptions(nCtx: 4096, nGpuLayers: 99, nThreads: 4, token2wavDevice: "gpu:0")
         )
-        _ = try await waitControl("bundle_ready", &cursor)
+        let validation = try await waitControl("bundle_loading", &cursor)
+        let llm = try await waitControl("bundle_loading", &cursor)
+        let warmup = try await waitControl("bundle_loading", &cursor)
+        XCTAssertEqual(Control.parse(validation), .bundleLoading(stage: "validating", progress: 0))
+        XCTAssertEqual(Control.parse(llm), .bundleLoading(stage: "llm", progress: 0.25))
+        XCTAssertEqual(Control.parse(warmup), .bundleLoading(stage: "warming_up", progress: nil))
+        let loaded = try await waitControl("bundle_ready", &cursor)
+        XCTAssertEqual(Control.parse(loaded), .bundleReady(footprintBytes: 123456))
 
         try host.createSession(ResidentHelperHost.SessionOptions(
             sessionId: "typed-1",
@@ -436,8 +462,22 @@ final class ResidentHelperHostTests: XCTestCase {
             ttsTemperature: 0.6
         ))
         let ready = try await waitControl("session_ready", &cursor)
-        XCTAssertNotNil(ready["kv"])
+        guard case .sessionReady(_, _, _, let kv, let readyFootprint) = Control.parse(ready) else {
+            return XCTFail("Missing typed session_ready")
+        }
+        XCTAssertEqual(kv?.used, 80)
+        XCTAssertEqual(readyFootprint, 124000)
         _ = try await waitControl("input_credit", &cursor)
+        try host.suspend()
+        _ = try await waitControl("suspended", &cursor)
+        try host.resume()
+        let resumed = try await waitControl("resumed", &cursor)
+        XCTAssertEqual(Control.parse(resumed), .resumed(generation: 1, sessionId: "typed-1", epoch: 3, kv: nil, footprintBytes: 124100))
+        _ = try await waitControl("input_credit", &cursor)
+        try host.getStatus()
+        let activeStatus = try await waitControl("status", &cursor)
+        XCTAssertEqual(Control.parse(activeStatus), .status(bundleLoaded: true, sessionActive: true, generation: 1, footprintBytes: 124500))
+        // A status reply must not consume the input credit.
         try host.pushPCM(Data(count: 32000))
 
         var decodedDecision: ResidentHelperHost.UnitMetrics?
@@ -455,7 +495,8 @@ final class ResidentHelperHostTests: XCTestCase {
                     XCTAssertEqual(text, "ok")
                     XCTAssertNil(kv)
                     decodedDecision = metrics
-                case .unitMetrics(_, _, _, _, let metrics):
+                case .unitMetrics(_, _, _, _, let metrics, let footprint):
+                    XCTAssertEqual(footprint, 125000)
                     decodedFinalMetrics = metrics
                 default:
                     break
@@ -477,9 +518,19 @@ final class ResidentHelperHostTests: XCTestCase {
         XCTAssertEqual(decodedFinalMetrics?.rtf, 0.32)
 
         try host.finish()
-        _ = try await waitControl("closed", &cursor)
+        let closed = try await waitControl("closed", &cursor)
+        guard case .closed(_, _, _, 1, 1, false, let summary?, let closedFootprint) = Control.parse(closed) else {
+            return XCTFail("Missing typed closed summary")
+        }
+        XCTAssertEqual(closedFootprint, 123600)
+        XCTAssertEqual(summary, ResidentHelperHost.SessionSummaryMetrics(
+            totalUnits: 1, speakUnits: 1, listenUnits: 0, listenWithTailUnits: 0,
+            droppedTurns: 0, droppedUnits: 0, kvPeakUsed: 120, firstPcmMs: 360,
+            decisionP50Ms: 72.5, decisionP95Ms: 72.5, unitTotalP50Ms: 320, unitTotalP95Ms: 320
+        ))
         try host.unloadBundle()
-        _ = try await waitControl("bundle_unloaded", &cursor)
+        let unloaded = try await waitControl("bundle_unloaded", &cursor)
+        XCTAssertEqual(Control.parse(unloaded), .bundleUnloaded(footprintBytes: 25000))
         try host.shutdown()
         let (status, clean, _) = try await waitReaped(&cursor)
         XCTAssertEqual(status, 0)
@@ -525,6 +576,29 @@ final class ResidentHelperHostTests: XCTestCase {
         let (status, clean, _) = try await waitReaped(&cursor)
         XCTAssertEqual(status, 0)
         XCTAssertTrue(clean)
+    }
+
+    func testSummaryOmissionsAndLegacyClosedDecodeAsNil() throws {
+        typealias Control = ResidentHelperHost.ControlEvent
+        var closed: [String: Any] = ["event": "closed", "v": 1, "generation": 1, "session_id": "abort",
+                                    "epoch": 2, "admitted": 0, "committed": 0, "aborted": true]
+        XCTAssertEqual(Control.parse(closed), .closed(generation: 1, sessionId: "abort", epoch: 2,
+            admitted: 0, committed: 0, aborted: true, summaryMetrics: nil, footprintBytes: nil))
+        closed["summary_metrics"] = ["total_units": 0, "speak_units": 0, "listen_units": 0, "listen_with_tail_units": 0]
+        guard case .closed(_, _, _, _, _, _, let summary?, nil) = Control.parse(closed) else {
+            return XCTFail("Missing typed abort summary")
+        }
+        XCTAssertEqual(summary, ResidentHelperHost.SessionSummaryMetrics(
+            totalUnits: 0, speakUnits: 0, listenUnits: 0, listenWithTailUnits: 0,
+            droppedTurns: nil, droppedUnits: nil, kvPeakUsed: nil, firstPcmMs: nil,
+            decisionP50Ms: nil, decisionP95Ms: nil, unitTotalP50Ms: nil, unitTotalP95Ms: nil
+        ))
+        let status = try JSONSerialization.jsonObject(with: Data("""
+            {"v":1,"event":"status","bundle_loaded":false,"session_active":false,"generation":18446744073709551615,"footprint_bytes":0.5}
+            """.utf8)) as? [String: Any]
+        XCTAssertEqual(Control.parse(try XCTUnwrap(status)), .status(
+            bundleLoaded: false, sessionActive: false, generation: UInt64.max, footprintBytes: nil
+        ))
     }
 }
 
