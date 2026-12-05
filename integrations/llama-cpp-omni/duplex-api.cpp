@@ -54,7 +54,8 @@ struct OwnedEvent {
 void kv_payload(od_event& event, const std::optional<KvTelemetry>& kv) {
     if (!kv) return;
     event.has_kv = 1;
-    event.kv = {kv->used, kv->capacity, kv->system_preserved, kv->dropped_turns, kv->dropped_units};
+    event.kv = {kv->used, kv->capacity, kv->system_preserved, kv->dropped_turns, kv->dropped_units,
+                kv->revision, kv->rolled_back_units, kv->rolled_back_tokens};
 }
 
 od_stage wire_stage(Stage stage) {
@@ -179,6 +180,7 @@ struct od_session {
                 backend->retire(retire->token);
             } else if (const auto* cancel = std::get_if<effects::CancelEpoch>(&effect)) {
                 backend->notify_cancel(cancel->new_epoch);
+                if (cancel->cause == ActionKind::UserInterrupt) backend->rollback_unheard(cancel->new_epoch);
                 revoke_credit();
                 std::erase_if(pending, [](const OwnedEvent& e) {
                     return e.value.kind == OD_DECISION || e.value.kind == OD_AUDIO_PCM || e.value.kind == OD_UNIT_METRICS;
@@ -216,9 +218,13 @@ struct od_session {
             return;
         }
         if (stage == Stage::LLM) {
-            if (state.life != Life::Active) return;
-            const auto kv = maintain_kv();
-            if (completion.token.job.epoch != state.epoch) return;
+            // A stale decode can still have applied its accepted input via
+            // replay. Service high water before admission of the next writer.
+            const auto kv = state.life == Life::Active ? maintain_kv() : std::nullopt;
+            if (state.life != Life::Active || completion.token.job.epoch != state.epoch) {
+                traces.erase(id);
+                return;
+            }
             const auto& dec = std::get<Decoded>(backend->payload());
             auto& trace = traces.at(id);
             trace.epoch = state.epoch;
@@ -316,6 +322,9 @@ struct od_session {
         }
 
         const auto enabled = runtime.enabled_events();
+        // Handle pending recovery even if no more input arrives, or the
+        // next transition is Suspend/Close rather than another LLM write.
+        backend->recover_kv();
         // Even with an Encode outstanding, finish committing the previous
         // PCM before the next LLM can replace the shared speech payload.
         for (const auto& event : enabled) {
@@ -551,6 +560,18 @@ od_status od_session_push(od_session* session, uint64_t seq, uint64_t epoch,
     });
 }
 
+od_status od_session_ack_playback(od_session* session, uint64_t seq, uint64_t epoch, uint64_t frames) {
+    return owned(session, [&] {
+        if (session->quarantined) return OD_QUARANTINED;
+        const auto life = session->runtime.snapshot().state.life;
+        if (life != Life::Active && life != Life::Draining && life != Life::Suspended) return OD_BLOCKED;
+        if (!session->backend->ack_playback(seq, epoch, frames)) {
+            return fail(OD_INVALID_ARGUMENT, "invalid playback identity, frame count, or gap in playback acknowledgements");
+        }
+        return OD_OK;
+    });
+}
+
 od_status od_session_poll(od_session* session, od_event* out) {
     return owned(session, [&] {
         if (!out) return fail(OD_INVALID_ARGUMENT, "null event output");
@@ -562,6 +583,21 @@ od_status od_session_poll(od_session* session, od_event* out) {
             if (status != OD_OK && session->pending.empty()) return status;
         }
         if (session->pending.empty()) return session->quarantined ? OD_QUARANTINED : OD_AGAIN;
+        if (session->pending.front().value.kind == OD_INTERRUPTED && !session->quarantined) {
+            const auto state = session->runtime.snapshot().state;
+            // Acknowledge the epoch immediately if a worker has not retired.
+            // That event deliberately carries no pre-recovery KV snapshot.
+            if (state.jobs.empty() && state.epoch == session->pending.front().value.epoch && state.life == Life::Active) {
+                const auto status = session->execute([&] {
+                    session->backend->recover_kv();
+                    const auto kv = session->backend->kv_status();
+                    session->observe_kv(kv);
+                    kv_payload(session->pending.front().value, kv);
+                    return OD_OK;
+                });
+                if (status != OD_OK) return status;
+            }
+        }
         session->delivered = std::move(session->pending.front());
         session->pending.pop_front();
         const auto& item = session->delivered;
@@ -574,6 +610,7 @@ od_status od_session_poll(od_session* session, od_event* out) {
         if (out->kind == OD_AUDIO_PCM) {
             out->pcm = item.pcm.data();
             out->frames = item.pcm.size();
+            session->backend->pcm_delivered(out->unit_seq, out->epoch, out->frames);
             auto& summary = session->summary;
             if (out->frames && session->first_admitted_at && !(summary.present & OD_SUMMARY_FIRST_PCM_MS)) {
                 summary.first_pcm_ms = elapsed_ms(*session->first_admitted_at);

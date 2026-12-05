@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "omni/duplex.h"
 
+#include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -143,6 +144,106 @@ static output converse(od_session* session, unit* samples, size_t count, int pau
     return result;
 }
 
+enum playback_case { UNHEARD, PARTIAL, FULL, WRITER_ACTIVE };
+
+static od_kv_telemetry verify_replay(od_bundle* bundle, unit* samples, enum playback_case mode) {
+    const char* names[] = {"unheard", "partial", "full", "writer-active"};
+    od_session_options options = od_default_session_options();
+    options.session_id = names[mode];
+    options.startup_listen = 1;
+    options.overlap_encode = 0;
+    od_session* session = NULL;
+    output observed = {0};
+    CHECK(od_session_create(bundle, &options, &session) == OD_OK);
+    CHECK(od_session_command(session, OD_START) == OD_OK);
+    const od_event ready = receive(session, OD_SESSION_READY, &observed);
+    CHECK(ready.has_kv && !ready.kv.revision && !ready.kv.rolled_back_units && !ready.kv.rolled_back_tokens);
+    od_event credit = receive(session, OD_INPUT_CREDIT, &observed);
+    CHECK(od_session_push(session, credit.unit_seq, credit.epoch, samples[0], OD_PCM_INPUT_FRAMES, 0) == OD_OK);
+    const od_event listen = receive(session, OD_DECISION, &observed);
+    CHECK(listen.decision == OD_LISTEN);
+    credit = receive(session, OD_INPUT_CREDIT, &observed);
+    CHECK(od_session_push(session, credit.unit_seq, credit.epoch, samples[1], OD_PCM_INPUT_FRAMES, 0) == OD_OK);
+    const od_event speak = receive(session, OD_DECISION, &observed);
+    CHECK(speak.decision == OD_SPEAK && speak.text_size && speak.unit_seq == 2);
+    CHECK(od_session_ack_playback(session, speak.unit_seq, speak.epoch, 0) == OD_INVALID_ARGUMENT);
+    const od_event audio = receive(session, OD_AUDIO_PCM, &observed);
+    CHECK(audio.unit_seq == speak.unit_seq && audio.epoch == speak.epoch);
+    CHECK(od_session_ack_playback(session, audio.unit_seq, audio.epoch + 1, 0) == OD_INVALID_ARGUMENT);
+    CHECK(od_session_ack_playback(session, audio.unit_seq, audio.epoch, audio.frames + 1) == OD_INVALID_ARGUMENT);
+    if (mode == PARTIAL || mode == FULL) {
+        const uint64_t played = mode == PARTIAL ? audio.frames / 2 : audio.frames;
+        CHECK(played > 0);
+        CHECK(od_session_ack_playback(session, audio.unit_seq, audio.epoch, played) == OD_OK);
+        CHECK(od_session_ack_playback(session, audio.unit_seq, audio.epoch, played) == OD_OK);
+        CHECK(od_session_ack_playback(session, audio.unit_seq, audio.epoch, played - 1) == OD_INVALID_ARGUMENT);
+    }
+    credit = receive(session, OD_INPUT_CREDIT, &observed);
+    CHECK(credit.unit_seq == 3);
+    CHECK(od_session_push(session, credit.unit_seq, credit.epoch, samples[0], OD_PCM_INPUT_FRAMES,
+                          mode == WRITER_ACTIVE ? 0 : OD_FORCE_LISTEN) == OD_OK);
+
+    od_kv_telemetry before = speak.kv;
+    if (mode == WRITER_ACTIVE) {
+        // The controller has submitted but not retired this job, even if
+        // the GPU finishes before the next API call.
+        od_event stage;
+        do { stage = receive(session, OD_STAGE, &observed); } while (stage.stage != OD_LLM);
+        CHECK(stage.unit_seq == 3);
+        observed.decisions = 3; // seeing a decision for #3 now is stale
+    } else {
+        const od_event later = receive(session, OD_DECISION, &observed);
+        CHECK(later.unit_seq == 3 && later.decision != OD_SPEAK && !later.text_size);
+        before = later.kv;
+        CHECK(receive(session, OD_INPUT_CREDIT, &observed).unit_seq == 4);
+    }
+
+    CHECK(od_session_command(session, mode == PARTIAL ? OD_FORCE_LISTEN_ON : OD_INTERRUPT) == OD_OK);
+    const od_event cut = receive(session, OD_INTERRUPTED, &observed);
+    CHECK(cut.epoch == audio.epoch + 1);
+    CHECK(od_session_ack_playback(session, audio.unit_seq, audio.epoch, audio.frames) == OD_INVALID_ARGUMENT);
+    const uint64_t frames_before = observed.frames;
+    credit = receive(session, OD_INPUT_CREDIT, &observed);
+    CHECK(credit.epoch == cut.epoch && credit.unit_seq == 4 && observed.frames == frames_before);
+
+    od_kv_telemetry after = cut.kv;
+    if (mode == WRITER_ACTIVE) {
+        CHECK(!cut.has_kv);
+        CHECK(od_session_command(session, OD_SUSPEND) == OD_OK);
+        const od_event suspended = receive(session, OD_SUSPENDED, &observed);
+        CHECK(suspended.has_kv);
+        after = suspended.kv;
+        CHECK(od_session_command(session, OD_RESUME) == OD_OK);
+        CHECK(receive(session, OD_RESUMED, &observed).kv.revision == after.revision);
+        credit = receive(session, OD_INPUT_CREDIT, &observed);
+    } else {
+        CHECK(cut.has_kv);
+    }
+    CHECK(after.system_preserved == ready.kv.used && after.used <= after.capacity && !after.dropped_units);
+    // The 1s fixtures share an embedding length. Each clean Listen unit
+    // has the first unit's measured prefix length plus its two closing tokens.
+    const int all_listen_used = ready.kv.used + 3 * (listen.kv.used - ready.kv.used + 2);
+    if (mode == FULL) {
+        CHECK(after.used == before.used && !after.revision && !after.rolled_back_units && !after.rolled_back_tokens);
+    } else {
+        CHECK(after.revision == before.revision + 1 && after.rolled_back_units > 0 && after.rolled_back_tokens > 0);
+        if (mode == UNHEARD) CHECK(after.used < before.used && after.used == all_listen_used);
+        if (mode == PARTIAL) CHECK(after.used > all_listen_used && after.rolled_back_units == 1);
+        if (mode == WRITER_ACTIVE) CHECK(after.used == all_listen_used);
+    }
+    CHECK(od_session_push(session, credit.unit_seq, credit.epoch, samples[1], OD_PCM_INPUT_FRAMES, OD_FORCE_LISTEN) == OD_OK);
+    const od_event continued = receive(session, OD_DECISION, &observed);
+    CHECK(continued.unit_seq == 4 && continued.decision == OD_LISTEN && continued.kv.revision == after.revision);
+    CHECK(continued.kv.used > after.used);
+    CHECK(od_session_command(session, OD_FINISH) == OD_OK);
+    const od_event closed = receive(session, OD_CLOSED, &observed);
+    CHECK(closed.admitted == 4 && closed.committed == 4 && od_session_destroy(session) == OD_OK);
+    printf("PASS C ABI KV %s: last_decision_used=%d recovered_used=%d revision=%" PRIu64 " rolled_back_units=%" PRIu64
+           " rolled_back_tokens=%" PRIu64 " continued_used=%d\n", names[mode], before.used, after.used,
+           after.revision, after.rolled_back_units, after.rolled_back_tokens, continued.kv.used);
+    return after;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "--help")) {
         puts("Usage: omni_c_api_probe /absolute/model.gguf /absolute/reference.wav UNIT.pcm UNIT.pcm [UNIT.pcm ...]\n"
@@ -236,8 +337,15 @@ int main(int argc, char** argv) {
     CHECK(closed.summary.total_units == 1 && closed.summary.speak_units == 0 && closed.summary.listen_units == 0 &&
           closed.summary.listen_with_tail_units == 0 && closed.summary.kv_peak_used > 0);
     CHECK(od_session_destroy(abort_session) == OD_OK);
+    puts("PASS C ABI: aborted/zero-PCM session omitted first_pcm_ms and all unsampled latencies");
+
+    const od_kv_telemetry unheard = verify_replay(bundle, samples, UNHEARD);
+    const od_kv_telemetry partial = verify_replay(bundle, samples, PARTIAL);
+    CHECK(unheard.rolled_back_units == 1 && unheard.rolled_back_tokens > 1);
+    CHECK(partial.rolled_back_tokens == unheard.rolled_back_tokens - unheard.rolled_back_tokens / 2);
+    (void)verify_replay(bundle, samples, FULL);
+    (void)verify_replay(bundle, samples, WRITER_ACTIVE);
     CHECK(od_bundle_destroy(bundle) == OD_OK);
     free(samples);
-    puts("PASS C ABI: aborted/zero-PCM session omitted first_pcm_ms and all unsampled latencies");
     return 0;
 }

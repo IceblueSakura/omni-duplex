@@ -57,10 +57,11 @@ import OmniSessionHost
         let load = ["model_path": args[2], "reference_audio_path": args[3]]
         let inputs = try args.dropFirst(4).map { try Data(contentsOf: URL(fileURLWithPath: $0)) }
         var frames = 0, decisions: [String] = []
+        var delivered: [ResidentHelperHost.Audio] = []
         let (stream, continuation) = AsyncStream<ResidentHelperHost.Event>.makeStream()
         var cursor = stream.makeAsyncIterator()
         let host = ResidentHelperHost { event in
-            if case .audio(let item) = event { frames += item.pcm16le.count / 2 }
+            if case .audio(let item) = event { frames += item.pcm16le.count / 2; delivered.append(item) }
             if case .control(let item) = event, item["event"] as? String == "decision" {
                 decisions.append("\(item["decision"] as? String ?? "?"):\(item["text"] as? String ?? "")")
             }
@@ -72,10 +73,14 @@ import OmniSessionHost
         _ = try await control("bundle_ready", &cursor)
         var first: (Int, [String])?
         var prefetched = false
+        var acked = 0
         for round in 1...2 {
-            frames = 0; decisions = []
+            frames = 0; decisions = []; delivered = []
             try host.send("create_session", fields: ["session_id": "swift-\(round)", "startup_listen": 1])
-            _ = try await control("session_ready", &cursor)
+            let ready = try await control("session_ready", &cursor)
+            guard case .sessionReady(_, _, _, let kv?, _) = ResidentHelperHost.ControlEvent.parse(ready),
+                  kv.revision == 0, kv.rolledBackUnits == 0, kv.rolledBackTokens == 0
+            else { throw Failure(message: "missing initial KV revision/rollback fields") }
             _ = try await control("input_credit", &cursor)
             if round == 1 {
                 try host.send("suspend")
@@ -97,12 +102,23 @@ import OmniSessionHost
             for input in inputs {
                 try host.pushPCM(input)
                 let credit = try await control("input_credit", &cursor)
-                if round == 1, !prefetched, credit["prefetch"] as? Bool == true {
+                if credit["prefetch"] as? Bool == true {
                     let idle = try await control("input_idle", &cursor)
                     guard idle["next_unit_seq"] as? Int == credit["next_unit_seq"] as? Int else {
                         throw Failure(message: "idle did not settle the prefetched credit")
                     }
                     prefetched = true
+                }
+                let pendingAcks = delivered
+                delivered.removeAll(keepingCapacity: true)
+                for pcm in pendingAcks {
+                    let played = UInt64(pcm.pcm16le.count / 2)
+                    try host.ackPlayback(unitSeq: pcm.unitSeq, epoch: pcm.epoch, playedFrames: played)
+                    let ack = try await control("playback_acked", &cursor)
+                    guard ResidentHelperHost.ControlEvent.parse(ack) == .playbackAcked(
+                        generation: pcm.generation, unitSeq: pcm.unitSeq, epoch: pcm.epoch, playedFrames: played
+                    ) else { throw Failure(message: "incorrect playback acknowledgement") }
+                    acked += 1
                 }
             }
             try host.send("finish")
@@ -114,8 +130,8 @@ import OmniSessionHost
         }
         try host.send("shutdown")
         _ = try await reaped(&cursor, clean: true)
-        guard prefetched else { throw Failure(message: "no prefetch idle checkpoint observed") }
-        print("PASS Swift resident host: two sessions with pause/resume, prefetch idle and matching \(frames) PCM frames")
+        guard prefetched, acked > 0 else { throw Failure(message: "no prefetch idle or ack checkpoint observed") }
+        print("PASS Swift resident host: two sessions with pause/resume, prefetch idle, \(acked) playback acks and matching \(frames) PCM frames")
 
         try host.launch(executable: exe, log: log, operationTimeout: 0.5)
         _ = try await control("hello", &cursor)

@@ -30,6 +30,13 @@
 3. `interrupt`、`suspend`、`resume`、`force_listen_on`、`force_listen_off`、`update_runtime_params(listen_prob_scale)`、`finish`、`abort` 都需当前 `generation`。`interrupted` 表示新代次；`suspended` 只在已排空后发出，包含保留的 KV；`resumed` 之后才给新许可。`force_listen(enabled,epoch)` 确认持续 Listen 的开关；从关切到开时，先发 `interrupted`。更新开口倾向只影响之后的 LLM 任务。`decision` 与 `stage` 都带 `unit_seq`、`epoch`，旧文本不会以新代次发送；`decision` 与发声结束后的 `unit_metrics` 按真值/省略原则附带 `metrics`（仅输出实测字段：`ms_apm`、`ms_vpm`、`ms_llm_prefill`、`ms_llm_decode`、`ms_tts`、`ms_t2w_mel`、`ms_t2w_vocoder`、`ms_unit_wall`、`pending_units`、`rtf`）。
 4. `closed` 返回真实 `admitted`、`committed`、`aborted` 与 `summary_metrics`，此后可以不重载权重直接创建下一轮。仅在无会话时允许 `unload_bundle`（返回 `bundle_unloaded`）或 `shutdown`（发 `bye` 后退出）。`faulted(life:"quarantined")` 后 Helper 失败退出；上层仍须等待 reaped，不凭事件或管道 EOF 重开。
 5. `get_status` 不需要 `generation`，也不改变会话状态、输入许可或看门狗；有无 Bundle 或会话均可查询。返回 `status(bundle_loaded,session_active,generation,footprint_bytes?)`。`session_active` 表示仍有会话句柄（包括暂停与排空）；`generation` 为最近分配的会话 ID，从未创建时为 `0`。同步加载期间的查询和其他命令一样在加载结束后处理。
+6. `ack_playback(generation,unit_seq,epoch,played_frames)` 报告该输出单元实际播放的累计单声道样本帧数（24 kHz，不是字节数或已入播放队列的帧数）。四个字段都是无符号整数；成功返回 `playback_acked`，原样返回四个字段。活动、暂停排空和暂停时均可发，不消耗输入许可、不改变会话阶段或看门狗。相同值可重发；推进播放头时不能跳过同 epoch 内较早的、已交付但未完全确认的 KV 窗口内单元。帧数不得倒退或超过已交付值，也不得引用未交付、已淘汰或被打断的输出身份，否则返回 `rejected`。请在 `interrupt` 或切换到 `force_listen_on` **之前**发送最后的确认。暂停本身不撤销已交付 PCM 的确认资格。Swift 宿主会填入当前 generation，调用者应丢弃来自旧会话或旧 Helper 进程的播放回调。
+
+打断时，已完整确认的单元保留原输出；部分确认的单元保留 `floor(文本 token 数 × played_frames / 已交付帧数)` 个文本 token，并补轮次结束标记。结果为零时只保留原始用户输入和 Listen 结束标记。帧比例是文本前缀的近似，不是逐词对齐；只按 PCM 包的输出单元归属计数，尚在声码流水线缓冲且未交付 PCM 的单元不能确认。`audio_pcm.final` 是轮次结束标记，不是单元确认的前提；当前每个单元最多交付一个 PCM 包。
+
+`kv` 包含 `kv_used`、`kv_capacity`、`kv_system_preserved`、`dropped_turns`、`dropped_units`，以及三个从 `0` 开始的无符号累计字段：`kv_revision`（每次回滚或滑窗淘汰递增）、`rolled_back_units`（改写了助手输出的单元数）、`rolled_back_tokens`（移除的助手文本 token 数，不含控制标记）。打断会先关闭旧 writer 的提交资格，等待 worker 退出后截断 KV 并依序重新 prefill 所有受影响的保留输入与输出。`interrupted` 若在排空前发出则省略 `kv`；后续 KV 样本才反映恢复后的状态。滑窗也从保留系统前缀重算幸存单元，不移位复用已受淘汰上下文影响的 KV 行。
+
+验证分层：`ctest --preset native -R kv_interleave` 检查无模型账本、部分播放和写入屏障；设置 `TLA2TOOLS_JAR` 后，用 `python3 tests/check_kv_interleave_trace.py build/native/omni_kv_interleave_tests` 把整事件的 C++ 轨迹重放到 `KvInterleave` 的两组配置中。TLC 不建模 token 或音频数值；实际 prefill 与协议另由真实权重探针 `omni_c_api_probe` 和 `scripts/verify_duplex_helper.py` 验证。
 
 `bundle_ready`、`session_ready`、`unit_metrics`、`resumed`、`closed`、`bundle_unloaded` 与 `status` 各自在发送前采样当前 Helper 进程的 macOS `task_vm_info.phys_footprint`（`footprint_bytes`，整数，单位为字节）。非 macOS 或查询失败时省略，不复用旧值。
 

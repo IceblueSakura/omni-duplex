@@ -135,6 +135,10 @@ final class ResidentHelperHostTests: XCTestCase {
                     send_ctrl('force_listen', generation=gen, session_id=sid, epoch=epoch, enabled=False)
                 elif op == 'update_runtime_params':
                     send_ctrl('runtime_params', generation=gen, listen_prob_scale=req['listen_prob_scale'])
+                elif op == 'ack_playback':
+                    assert req['generation'] == gen and req['epoch'] == 1 and req['unit_seq'] == 1
+                    send_ctrl('playback_acked', generation=gen, unit_seq=req['unit_seq'],
+                              epoch=req['epoch'], played_frames=req['played_frames'])
                 elif op == 'suspend':
                     epoch += 1
                     send_ctrl('suspending', generation=gen, session_id='s', epoch=epoch)
@@ -144,7 +148,10 @@ final class ResidentHelperHostTests: XCTestCase {
                     epoch += 1
                     send_ctrl('suspended', generation=gen, session_id='s', epoch=epoch)
                 elif op == 'resume':
-                    send_ctrl('resumed', generation=gen, session_id=sid, epoch=epoch, footprint_bytes=124100)
+                    kv = ({'kv_used': 94, 'kv_capacity': 4096, 'kv_system_preserved': 80, 'dropped_turns': 0,
+                           'dropped_units': 0, 'kv_revision': 2, 'rolled_back_units': 1, 'rolled_back_tokens': 7}
+                          if MODE == 'ack' else None)
+                    send_ctrl('resumed', generation=gen, session_id=sid, epoch=epoch, footprint_bytes=124100, kv=kv)
                     send_ctrl('input_credit', generation=gen, session_id=sid,
                               next_unit_seq=admitted + 1, epoch=epoch, prefetch=False)
                 elif op == 'finish':
@@ -214,6 +221,53 @@ final class ResidentHelperHostTests: XCTestCase {
         }
         XCTFail("Stream ended waiting for reaped")
         throw CancellationError()
+    }
+
+    func testPlaybackAcknowledgementKeepsCreditAndAllowsPauseDrain() async throws {
+        let exe = try makeMockHelper(mode: "ack")
+        let (host, start) = makeHostStream()
+        var cursor = start
+        try host.launch(executable: exe, log: .standardError)
+        _ = try await waitControl("hello", &cursor)
+        XCTAssertThrowsError(try host.ackPlayback(unitSeq: 1, epoch: 1, playedFrames: 1))
+        try host.loadBundle(modelPath: URL(fileURLWithPath: "/model.gguf"), referenceAudio: URL(fileURLWithPath: "/voice.wav"))
+        _ = try await waitControl("bundle_ready", &cursor)
+        try host.createSession(.init(sessionId: "ack"))
+        let ready = try await waitControl("session_ready", &cursor)
+        guard case .sessionReady(_, _, _, let oldKv?, _) = ResidentHelperHost.ControlEvent.parse(ready) else {
+            return XCTFail("missing legacy KV")
+        }
+        XCTAssertNil(oldKv.revision)
+        XCTAssertNil(oldKv.rolledBackUnits)
+        XCTAssertNil(oldKv.rolledBackTokens)
+        _ = try await waitControl("input_credit", &cursor)
+        try host.ackPlayback(unitSeq: 1, epoch: 1, playedFrames: 1)
+        let active = try await waitControl("playback_acked", &cursor)
+        XCTAssertEqual(ResidentHelperHost.ControlEvent.parse(active), .playbackAcked(generation: 1, unitSeq: 1, epoch: 1, playedFrames: 1))
+        try host.pushPCM(Data(repeating: 0, count: 32000)) // the ack did not spend the credit
+        _ = try await waitControl("unit_metrics", &cursor)
+        try host.suspend()
+        try host.ackPlayback(unitSeq: 1, epoch: 1, playedFrames: 2) // .pausing, before reading the reply
+        _ = try await waitControl("suspended", &cursor)
+        let draining = try await waitControl("playback_acked", &cursor)
+        XCTAssertEqual(ResidentHelperHost.ControlEvent.parse(draining), .playbackAcked(generation: 1, unitSeq: 1, epoch: 1, playedFrames: 2))
+        try host.ackPlayback(unitSeq: 1, epoch: 1, playedFrames: 4)
+        let suspended = try await waitControl("playback_acked", &cursor)
+        XCTAssertEqual(ResidentHelperHost.ControlEvent.parse(suspended), .playbackAcked(generation: 1, unitSeq: 1, epoch: 1, playedFrames: 4))
+        try host.resume()
+        let resumed = try await waitControl("resumed", &cursor)
+        guard case .resumed(_, _, _, let kv?, _) = ResidentHelperHost.ControlEvent.parse(resumed) else {
+            return XCTFail("missing recovery telemetry")
+        }
+        XCTAssertEqual(kv.revision, 2)
+        XCTAssertEqual(kv.rolledBackUnits, 1)
+        XCTAssertEqual(kv.rolledBackTokens, 7)
+        XCTAssertEqual(ResidentHelperHost.Event.control(resumed).kvTelemetry, kv)
+        try host.finish()
+        _ = try await waitControl("closed", &cursor)
+        try host.shutdown()
+        let (_, clean, _) = try await waitReaped(&cursor)
+        XCTAssertTrue(clean)
     }
 
     func testFullSessionRoundTrip() async throws {

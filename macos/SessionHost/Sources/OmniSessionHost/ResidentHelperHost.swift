@@ -106,15 +106,16 @@ import Foundation
         case ("suspend", .active): next = .pausing
         case ("resume", .suspended): next = .resuming
         case ("finish", .active), ("finish", .suspended), ("abort", .active), ("abort", .suspended): next = .closing
+        case ("ack_playback", .active), ("ack_playback", .pausing), ("ack_playback", .suspended): next = nil
         case ("interrupt", .active), ("force_listen_on", .active), ("force_listen_off", .active),
              ("update_runtime_params", .active): next = .active
         default: throw Failure.invalidState
         }
-        if next != nil, let generation = c.generation { body["generation"] = generation }
+        if next != nil || op == "ack_playback", let generation = c.generation { body["generation"] = generation }
         let payload = try JSONSerialization.data(withJSONObject: body)
         guard payload.count <= 65536 else { throw Failure.invalidFrame }
         enqueue(c, type: 1, payload: payload)
-        guard let next else { return } // status does not mutate phase, credit or deadline
+        guard let next else { return } // status and playback ack leave phase, credit and deadline alone
         c.phase = next
         switch next {
         case .loading, .creating, .unloading, .resuming, .stopping: arm(c, "command_timeout")
@@ -262,7 +263,7 @@ import Foundation
             else { c.phase = .idle; c.generation = nil; c.credit = nil; c.deadline?.cancel() }
         case "rejected":
             if [.loading, .unloading, .creating].contains(c.phase) { c.phase = .idle; c.deadline?.cancel() }
-        case "runtime_params", "force_listen", "unit_metrics", "status": break
+        case "runtime_params", "force_listen", "unit_metrics", "status", "playback_acked": break
         case "bye" where c.phase == .stopping: c.bye = true
         default: force(c, "unexpected_helper_event"); return
         }

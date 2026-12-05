@@ -153,6 +153,65 @@ class Helper:
         print(f'PASS {label}: generation={generation} ready_ms={ready_ms:.1f}, {frames} PCM frames', flush=True)
         return generation, decisions, frames
 
+    async def playback_recovery(self, inputs):
+        await self.send('create_session', session_id='playback-recovery', startup_listen=1, overlap_encode=False)
+        ready = await self.receive('session_ready')
+        generation = ready['generation']
+        rollback_fields = ('kv_revision', 'rolled_back_units', 'rolled_back_tokens')
+        require(all(ready['kv'][key] == 0 for key in rollback_fields), 'dirty KV in new session')
+        credit = await self.receive('input_credit')
+        for seq in range(1, 5):
+            await self.input_pcm(credit, inputs[seq - 1], flags=seq == 4)
+            decision = await self.receive('decision')
+            require(decision['unit_seq'] == seq, f'wrong decision identity: {decision}')
+            if seq == 1:
+                credit = await self.receive('input_credit')
+                continue
+            if seq == 4:
+                require(decision['decision'] == 'listen_with_tail' and not decision['text'], f'expected a Listen tail: {decision}')
+            else:
+                require(decision['decision'] == 'speak' and decision['text'], f'expected spoken text: {decision}')
+            audio = await self.receive('audio_pcm')
+            require(audio['unit_seq'] == seq and audio['nonzero'], f'expected emitted PCM: {audio}')
+            # The helper can send the next credit before it reads the ack.
+            # Save and use that same credit after the round trip.
+            credit = await self.receive('input_credit')
+            if seq == 2:
+                ack = dict(generation=generation, unit_seq=seq, epoch=audio['epoch'], played_frames=audio['frames'])
+                for invalid in (dict(ack, played_frames=audio['frames'] + 1), dict(ack, played_frames=-1),
+                                dict(ack, generation=generation - 1), dict(ack, epoch=audio['epoch'] + 1)):
+                    await self.send('ack_playback', **invalid)
+                    require((await self.receive('rejected'))['op'] == 'ack_playback', f'accepted invalid ack {invalid}')
+                await self.send('ack_playback', **ack)
+                reply = await self.receive('playback_acked')
+                require(all(reply[key] == value for key, value in ack.items()), f'wrong ack echo: {reply}')
+            if seq == 4:
+                await self.send('ack_playback', generation=generation, unit_seq=seq, epoch=audio['epoch'], played_frames=audio['frames'])
+                require((await self.receive('rejected'))['op'] == 'ack_playback', 'ack skipped an earlier delivered unit')
+
+        # Unit 3 remains unacknowledged. Unit 4 was already processed in
+        # the old context and must now be replayed, not dropped or shifted.
+        await self.send('interrupt', generation=generation)
+        cut = await self.receive('interrupted')
+        before, after = decision['kv'], cut['kv']
+        require(after['kv_revision'] == before['kv_revision'] + 1 and after['rolled_back_units'] == 1
+                and after['rolled_back_tokens'] > 0 and before['kv_used'] > after['kv_used'] > after['kv_system_preserved'],
+                f'bad post-rollback KV: {before} -> {after}')
+        credit = await self.receive('input_credit')
+        require(credit['epoch'] == cut['epoch'] and credit['next_unit_seq'] == 5, f'bad continuation: {credit}')
+        await self.send('ack_playback', **ack)
+        require((await self.receive('rejected'))['op'] == 'ack_playback', 'ack crossed interrupt epoch')
+        await self.input_pcm(credit, inputs[4], flags=1)
+        resumed = await self.receive('decision')
+        require(resumed['unit_seq'] == 5 and resumed['decision'] == 'listen'
+                and all(resumed['kv'][key] == after[key] for key in rollback_fields), f'bad continuation: {resumed}')
+        await self.send('finish', generation=generation)
+        closed = await self.receive('closed')
+        require(closed['committed'] == closed['admitted'] == 5, f'input lost on replay: {closed}')
+        print(f"PASS ack_playback/playback_acked: {ack['played_frames']} frames; interrupt KV "
+              f"{before['kv_used']}->{after['kv_used']}, revision={after['kv_revision']}, "
+              f"rolled_back_units={after['rolled_back_units']} rolled_back_tokens={after['rolled_back_tokens']}", flush=True)
+
     async def abort_after_listen(self, inputs):
         # The low watermarks used by the native audio verifier force a real KV
         # slide. The decision only exposes the post-slide snapshot.
@@ -176,6 +235,8 @@ class Helper:
                 f'bad zero-PCM abort summary: {closed}')
         require(summary['dropped_turns'] == 0 and summary['dropped_units'] == decisions[-1]['kv']['dropped_units'] > 0
                 and summary['kv_peak_used'] > 120 >= max(e['kv']['kv_used'] for e in decisions), f'bad pre-slide KV peak: {summary}')
+        require(decisions[-1]['kv']['kv_revision'] > 0 and decisions[-1]['kv']['rolled_back_units'] == 0,
+                'sliding window failed to invalidate the KV revision independently of playback')
         walls = sorted(e['metrics']['ms_unit_wall'] for e in decisions)
         for pct in (50, 95):
             wall = walls[math.ceil(len(walls) * pct / 100) - 1]
@@ -231,6 +292,7 @@ async def run(args):
             next_gen, next_decisions, next_frames = await client.converse('second', inputs, old_generation=generation)
             require(next_gen > generation and decisions == next_decisions and frames == next_frames, 'bundle reuse changed output')
             await client.status(loaded=True, active=False, generation=next_gen)
+            await client.playback_recovery(inputs)
             last_gen = await client.abort_after_listen(inputs)
             require(sum(e['event'] == 'bundle_loading' for e in client.seen) == len(LOAD_STAGES), 'reloaded bundle')
             await client.send('unload_bundle')

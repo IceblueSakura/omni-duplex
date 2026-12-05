@@ -75,6 +75,15 @@ struct KvTelemetry {
     int system_preserved;
     int dropped_turns;
     int dropped_units;
+    std::uint64_t revision;
+    std::uint64_t rolled_back_units;
+    std::uint64_t rolled_back_tokens;
+};
+
+struct ReplayToken {
+    std::int32_t id;
+    bool sampled;
+    bool text;
 };
 
 struct Decoded {
@@ -85,6 +94,8 @@ struct Decoded {
     bool finish_turn = false;
     double ms_llm_prefill = 0.0;
     double ms_llm_decode = 0.0;
+    std::vector<ReplayToken> kv_body;
+    std::optional<std::int32_t> sampled_tail;
 };
 
 struct Tokens { std::vector<std::int32_t> values; bool final = false; double ms_tts = 0.0; };
@@ -131,6 +142,13 @@ public:
     Encoded encode(const std::vector<std::int16_t>& input);
     void set_listen_prob_scale(float scale); // serialize with decode
     Decoded decode(Encoded& input, bool last_input, UnitFlags flags = {});
+    void begin_llm(); // owner, before dispatch
+    void invalidate_llm() noexcept; // owner, logical only, even with an active writer
+    bool retire_llm(std::uint64_t unit, std::uint64_t epoch, Encoded&& input, Decoded& result);
+    void rollback_unheard(std::uint64_t new_epoch) noexcept; // request, not a physical KV write
+    void recover_kv(); // serialized after worker retirement, before any new LLM job
+    void pcm_delivered(std::uint64_t unit, std::uint64_t epoch, std::size_t frames, bool output_only);
+    bool ack_playback(std::uint64_t unit, std::uint64_t epoch, std::uint64_t frames);
     // Owner-thread checkpoint: call after LLM retires, while Active and before
     // dispatching another LLM write. On resume, service it before new LLM work.
     std::optional<KvTelemetry> maintain_kv();

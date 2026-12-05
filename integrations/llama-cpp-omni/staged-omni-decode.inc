@@ -47,6 +47,7 @@ inline OmniStagedDecodeStep duplex_decode_staged_step(
         std::string& response,
         std::vector<llama_token>& chunk_token_ids,
         std::vector<float>& chunk_hidden_states,
+        omni::staged::Decoded& output,
         std::vector<std::int32_t>* deferred_tail) {
     llama_token sampled_token = 0;
     std::string sampled_piece;
@@ -69,6 +70,7 @@ inline OmniStagedDecodeStep duplex_decode_staged_step(
     }
 
     if (is_end_token(ctx_omni, sampled_token)) {
+        output.sampled_tail = sampled_token;
         deferred_tail->push_back(sampled_token);
         llm_finish = true;
         if (token_type == OmniTokenType::TURN_EOS
@@ -85,7 +87,8 @@ inline OmniStagedDecodeStep duplex_decode_staged_step(
         return OmniStagedDecodeStep::Break;
     }
 
-    if (is_valid_tts_token(sampled_token)) {
+    const bool text_token = is_valid_tts_token(sampled_token);
+    if (text_token) {
         float* hidden_states = nullptr;
         if (!eval_id_with_hidden(ctx_omni, params, sampled_token, &ctx_omni->n_past, hidden_states) ||
             hidden_states == nullptr) {
@@ -107,6 +110,7 @@ inline OmniStagedDecodeStep duplex_decode_staged_step(
         }
     }
 
+    output.kv_body.push_back({sampled_token, true, text_token});
     response += sampled_piece;
     return OmniStagedDecodeStep::Continue;
 }

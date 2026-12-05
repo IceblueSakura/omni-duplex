@@ -166,6 +166,7 @@ omni_replace_required(decoder [=[    if (ctx_omni->force_listen_used < ctx_omni-
         }
         if (output && deferred_tail) {
             if (ctx_omni->special_token_listen >= 0) {
+                output->sampled_tail = ctx_omni->special_token_listen;
                 deferred_tail->push_back(ctx_omni->special_token_listen);
             }
             if (ctx_omni->special_token_unit_end >= 0) {
@@ -194,7 +195,7 @@ omni_replace_required(decoder [=[        while (jl < step_size && !llm_finish
                     ctx_omni, params, llm_n_embd, max_chunk_tokens,
                     total_tokens_generated, jl, current_chunk_tokens,
                     llm_finish, local_is_end_of_turn, chunk_limit_reached,
-                    response, chunk_token_ids, chunk_hidden_states, deferred_tail);
+                    response, chunk_token_ids, chunk_hidden_states, *output, deferred_tail);
                 if (step == OmniStagedDecodeStep::Continue) continue;
                 if (step == OmniStagedDecodeStep::Break) break;
                 return false;
@@ -240,6 +241,7 @@ omni_replace_required(decoder [=[        // chunk 限制：强制补 <|chunk_eos
             } else {
                 std::vector<llama_token> t = {ctx_omni->special_token_unit_end};
                 if (!eval_tokens(ctx_omni, params, t, params->n_batch, &ctx_omni->n_past) && output) return false;
+                if (output) output->kv_body.push_back({ctx_omni->special_token_unit_end, false, false});
             }
         }]=])
 omni_replace_required(decoder "if (ctx_omni->sliding_window_config.mode != \"off\") {"

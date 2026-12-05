@@ -112,6 +112,8 @@ typedef enum od_decision { OD_LISTEN, OD_SPEAK, OD_LISTEN_WITH_TAIL } od_decisio
 
 typedef struct od_kv_telemetry {
     int32_t used, capacity, system_preserved, dropped_turns, dropped_units;
+    uint64_t revision; /* starts at 0; increments at rollback or window eviction */
+    uint64_t rolled_back_units, rolled_back_tokens; /* affected units and removed assistant text tokens */
 } od_kv_telemetry;
 
 typedef struct od_event {
@@ -150,6 +152,14 @@ od_status od_bundle_destroy(od_bundle*);
 od_status od_session_create(od_bundle*, const od_session_options*, od_session** out);
 od_status od_session_command(od_session*, od_command);
 od_status od_session_set_listen_prob_scale(od_session*, float scale);
+
+/* Cumulative actually played mono frames for a live (unit_seq, epoch) from
+ * OD_AUDIO_PCM. Equal updates are idempotent. Regressions, counts beyond
+ * delivered frames, gaps over earlier delivered units of the same epoch,
+ * unknown/evicted units and epochs cut by an interrupt
+ * return OD_INVALID_ARGUMENT (no clamping). Send the latest ack BEFORE
+ * interrupt/force-listen. Accepted while active, draining or suspended. */
+od_status od_session_ack_playback(od_session*, uint64_t unit_seq, uint64_t epoch, uint64_t played_frames);
 
 /* Copy exactly one mono PCM16 input from the most recently issued credit. Both
  * seq and epoch must match. A disturbance revokes unused credits. */

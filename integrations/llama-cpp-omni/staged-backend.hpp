@@ -40,9 +40,16 @@ public:
     bool forcing_listen() const { return force_listen_; }
     void set_force_listen(bool enabled) { force_listen_ = enabled; }
     void set_listen_prob_scale(float scale) { listen_prob_scale_ = scale; }
+    void rollback_unheard(Epoch epoch) noexcept { session_.rollback_unheard(epoch); }
+    void recover_kv() { session_.recover_kv(); }
+    void pcm_delivered(Id id, Epoch epoch, std::size_t frames) {
+        session_.pcm_delivered(id, epoch, frames, id == tail_id_);
+    }
+    bool ack_playback(Id id, Epoch epoch, std::uint64_t frames) { return session_.ack_playback(id, epoch, frames); }
     void prepare_tail(Id id) {
         payload_ = Decoded{.speaks = true, .listen = true, .finish_turn = true};
         payload_id_ = id;
+        tail_id_ = id;
     }
 
     SubmitStatus try_submit(const JobToken& token) override {
@@ -72,6 +79,7 @@ public:
                 return SubmitStatus::Invalid;
             }
             vocoder_started_.store(false, std::memory_order_relaxed);
+            if (job.stage == Stage::LLM) session_.begin_llm();
             line.work = std::async(std::launch::async, [this, job, force_listen = force_listen_, scale = listen_prob_scale_]() -> Payload {
                 session_.enter_epoch(job.epoch);
                 switch (job.stage) {
@@ -94,7 +102,11 @@ public:
         return SubmitStatus::Accepted;
     }
 
-    void notify_cancel(Epoch epoch) noexcept override { epoch_ = std::max(epoch_, epoch); }
+    void notify_cancel(Epoch epoch) noexcept override {
+        if (epoch <= epoch_) return;
+        epoch_ = epoch;
+        session_.invalidate_llm();
+    }
 
     std::optional<BackendCompletion> poll_completion() override {
         // Process speech first so a prefetched embedding never delays PCM.
@@ -106,7 +118,12 @@ public:
                 encoded_ = std::get<Encoded>(std::move(result));
                 return completion;
             }
-            if (completion.token.job.stage == Stage::LLM) encoded_.reset();
+            if (completion.token.job.stage == Stage::LLM) {
+                const auto& job = completion.token.job;
+                const bool live = session_.retire_llm(job.id, job.epoch, std::move(*encoded_), std::get<Decoded>(result));
+                encoded_.reset();
+                if (!live) result = Decoded{}; // no stale text, condition states or speech decision
+            }
             payload_ = std::move(result);
             payload_id_ = completion.token.job.id;
             if (const auto* decoded = std::get_if<Decoded>(&payload_); decoded && decoded->speaks) {
@@ -126,6 +143,7 @@ public:
         auto& line = lane(token.job.stage);
         if (line.token != token) throw std::logic_error("Runtime retired an unmatched backend job");
         line.token.reset();
+        if (token.job.stage == Stage::LLM) session_.recover_kv();
     }
 
     const std::optional<Encoded>& encoded() const { return encoded_; }
@@ -148,6 +166,7 @@ private:
     std::optional<Encoded> encoded_;
     Payload payload_;
     Id payload_id_ = 0;
+    Id tail_id_ = 0;
     Epoch epoch_ = 1;
     std::array<Id, 4> last_id_{};
     // Join both before destroying storage or the engine if unwinding.

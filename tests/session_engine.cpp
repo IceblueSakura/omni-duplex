@@ -40,6 +40,10 @@ Decoded DuplexSession::decode(Encoded&, bool last, UnitFlags flags) {
     return {.text = "分段\n\"test\"", .speaks = true, .finish_turn = last};
 }
 std::optional<KvTelemetry> DuplexSession::maintain_kv() { return std::nullopt; }
+void DuplexSession::begin_llm() {}
+void DuplexSession::invalidate_llm() noexcept {}
+bool DuplexSession::retire_llm(std::uint64_t, std::uint64_t, Encoded&&, Decoded&) { return true; }
+void DuplexSession::recover_kv() {}
 Tokens DuplexSession::synthesize(Decoded& input) {
     gate("TTS"); impl_->open = !input.finish_turn; return {{1}, input.finish_turn};
 }

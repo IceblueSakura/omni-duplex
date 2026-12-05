@@ -11,6 +11,7 @@ add_library(omni_runtime
     src/runtime.cpp
     src/trace.cpp
     src/manual_backend.cpp
+    src/kv_interleave.cpp
 )
 add_library(omni::runtime ALIAS omni_runtime)
 target_compile_features(omni_runtime PUBLIC cxx_std_20)
@@ -54,6 +55,9 @@ if(OMNI_LLAMA_CPP_OMNI_SOURCE)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(omni_kv_interleave_tests tests/kv_interleave_tests.cpp)
+    target_link_libraries(omni_kv_interleave_tests PRIVATE omni::runtime)
+    add_test(NAME kv_interleave COMMAND omni_kv_interleave_tests)
     add_executable(omni_runtime_tests tests/runtime_tests.cpp)
     target_link_libraries(omni_runtime_tests PRIVATE omni::runtime)
     add_test(NAME runtime_protocol COMMAND omni_runtime_tests)

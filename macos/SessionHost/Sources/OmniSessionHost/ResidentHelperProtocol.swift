@@ -72,13 +72,22 @@ extension ResidentHelperHost {
         public let systemPreserved: Int
         public let droppedTurns: Int
         public let droppedUnits: Int
+        public let revision: UInt64?
+        public let rolledBackUnits: UInt64?
+        public let rolledBackTokens: UInt64?
 
-        public init(used: Int, capacity: Int, systemPreserved: Int, droppedTurns: Int, droppedUnits: Int) {
+        public init(
+            used: Int, capacity: Int, systemPreserved: Int, droppedTurns: Int, droppedUnits: Int,
+            revision: UInt64? = nil, rolledBackUnits: UInt64? = nil, rolledBackTokens: UInt64? = nil
+        ) {
             self.used = used
             self.capacity = capacity
             self.systemPreserved = systemPreserved
             self.droppedTurns = droppedTurns
             self.droppedUnits = droppedUnits
+            self.revision = revision
+            self.rolledBackUnits = rolledBackUnits
+            self.rolledBackTokens = rolledBackTokens
         }
     }
 
@@ -162,6 +171,7 @@ extension ResidentHelperHost {
             generation: UInt64, sessionId: String, epoch: UInt64, unitSeq: UInt64, metrics: UnitMetrics, footprintBytes: UInt64?
         )
         case interrupted(generation: UInt64, sessionId: String, epoch: UInt64)
+        case playbackAcked(generation: UInt64, unitSeq: UInt64, epoch: UInt64, playedFrames: UInt64)
         case forceListenChanged(generation: UInt64, sessionId: String, epoch: UInt64, enabled: Bool)
         case runtimeParamsUpdated(generation: UInt64, listenProbScale: Double)
         case suspended(generation: UInt64, sessionId: String, epoch: UInt64, kv: KvTelemetry?)
@@ -239,6 +249,10 @@ extension ResidentHelperHost {
                       let seq = jsonUInt64(dict["unit_seq"]),
                       let metrics = parseMetrics(dict["metrics"]) else { return nil }
                 return .unitMetrics(generation: gen, sessionId: sid, epoch: epoch, unitSeq: seq, metrics: metrics, footprintBytes: footprint)
+            case "playback_acked":
+                guard let gen = jsonUInt64(dict["generation"]), let seq = jsonUInt64(dict["unit_seq"]),
+                      let epoch = jsonUInt64(dict["epoch"]), let frames = jsonUInt64(dict["played_frames"]) else { return nil }
+                return .playbackAcked(generation: gen, unitSeq: seq, epoch: epoch, playedFrames: frames)
             case "interrupted":
                 guard let gen = jsonUInt64(dict["generation"]),
                       let sid = dict["session_id"] as? String,
@@ -346,6 +360,11 @@ extension ResidentHelperHost {
     }
 
     public func interrupt() throws { try send("interrupt") }
+    /// Report cumulative rendered frames for this unit before interrupting its epoch.
+    /// Callers must discard late render callbacks from older sessions or Helper processes.
+    public func ackPlayback(unitSeq: UInt64, epoch: UInt64, playedFrames: UInt64) throws {
+        try send("ack_playback", fields: ["unit_seq": unitSeq, "epoch": epoch, "played_frames": playedFrames])
+    }
     public func suspend() throws { try send("suspend") }
     public func resume() throws { try send("resume") }
     public func setForceListen(_ enabled: Bool) throws { try send(enabled ? "force_listen_on" : "force_listen_off") }
@@ -361,6 +380,12 @@ extension ResidentHelperHost.Event {
     public var decodedControl: ResidentHelperHost.ControlEvent? {
         guard case .control(let fields) = self else { return nil }
         return ResidentHelperHost.ControlEvent.parse(fields)
+    }
+
+    /// A consistent KV checkpoint, when present (including a quiescent interrupt).
+    public var kvTelemetry: ResidentHelperHost.KvTelemetry? {
+        guard case .control(let fields) = self else { return nil }
+        return parseKv(fields["kv"])
     }
 }
 
@@ -401,7 +426,9 @@ private func parseKv(_ value: Any?) -> ResidentHelperHost.KvTelemetry? {
           let turns = jsonInt(dict["dropped_turns"]),
           let units = jsonInt(dict["dropped_units"]) else { return nil }
     return ResidentHelperHost.KvTelemetry(
-        used: used, capacity: capacity, systemPreserved: preserved, droppedTurns: turns, droppedUnits: units
+        used: used, capacity: capacity, systemPreserved: preserved, droppedTurns: turns, droppedUnits: units,
+        revision: jsonUInt64(dict["kv_revision"]), rolledBackUnits: jsonUInt64(dict["rolled_back_units"]),
+        rolledBackTokens: jsonUInt64(dict["rolled_back_tokens"])
     )
 }
 

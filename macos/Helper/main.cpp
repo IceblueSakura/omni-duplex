@@ -339,6 +339,19 @@ private:
             for (const auto& [name, action] : commands_) {
                 if (op == name) { checked(op, od_session_command(session_, action)); return; }
             }
+            if (op == "ack_playback") {
+                const auto uint_field = [&](const char* key) {
+                    const auto& field = request.at(key);
+                    if (!field.is_number_unsigned()) throw std::invalid_argument("expected an unsigned integer playback field");
+                    return field.get<uint64_t>();
+                };
+                const auto seq = uint_field("unit_seq"), epoch = uint_field("epoch"), frames = uint_field("played_frames");
+                const auto result = od_session_ack_playback(session_, seq, epoch, frames);
+                if (result != OD_OK) { checked(op, result); return; }
+                frames_.event("playback_acked", {{"generation", generation_}, {"unit_seq", seq}, {"epoch", epoch},
+                                                 {"played_frames", frames}});
+                return;
+            }
             if (op == "update_runtime_params" && request.contains("listen_prob_scale") && request["listen_prob_scale"].is_number()) {
                 const auto scale = request["listen_prob_scale"].get<float>();
                 const auto result = od_session_set_listen_prob_scale(session_, scale);
@@ -366,7 +379,8 @@ private:
         if (event.has_kv) {
             fields["kv"] = {{"kv_used", event.kv.used}, {"kv_capacity", event.kv.capacity},
                 {"kv_system_preserved", event.kv.system_preserved}, {"dropped_turns", event.kv.dropped_turns},
-                {"dropped_units", event.kv.dropped_units}};
+                {"dropped_units", event.kv.dropped_units}, {"kv_revision", event.kv.revision},
+                {"rolled_back_units", event.kv.rolled_back_units}, {"rolled_back_tokens", event.kv.rolled_back_tokens}};
         }
         if (event.has_metrics) {
             fields["metrics"] = metrics_json(event.metrics);
