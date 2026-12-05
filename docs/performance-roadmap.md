@@ -1,6 +1,6 @@
 # 性能与内存优化清单（第二阶段）
 
-> **执行顺序声明**：本清单安排在 [Omni 全功能补齐清单](feature-roadmap.md) 之后系统推进。在核心新功能（实时视觉推流 `F1-1a`、多切片、动态音色克隆等；`F0-2` 与 `F0-3` 已完成）形态落稳后，直接利用 `OD_UNIT_METRICS` / `unit_metrics` 7 阶段耗时埋点与 `closed.summary_metrics` 开展端到端剖析与 A/B 回归，避免在未定型路径上重复调优。（例外：若推进 `F1-1a` 视觉推流时 16 GiB 设备因当前 `~4.88 GiB` 内存受阻，可提前抽调本清单中的 `P1-1` 离线量化先行解锁。）
+> **阶段策略声明**：本清单在完成阶段审阅与 App 实景接入（`F0-1`）后，按真实使用中暴露的首要延迟/内存痛点按需拉动。当前引擎侧 `F0-2`、`F0-3`、`F1-1a` 与 `F1-1b` 运行时均已就位，并内置了 `OD_UNIT_METRICS`（含 `vision_frame`）、`closed.summary_metrics` 与动态 `footprint_bytes` 观测能力，可直接支撑后续基于真实 App 数据的精准剖析与 A/B 回归。
 
 ---
 
@@ -27,9 +27,9 @@
 - **Token2Wav（当前最大单一耗时段，正常窗口总计 `~346.6 ms -> ~272 ms`）**：
   - **Token2Mel（Metal FP16）**：开启运行时 FP16（`OMNI_T2W_FP16=1`）+ 常驻 Flow Graph + `std::shared_ptr` 共享 `prompt_cache.gguf`，消除 `~270–280 ms` 尖峰并使 p50 从 `168.24 ms` 降至 **`161.61 ms`**（音质 `rms_ratio = 0.9990`, `log_stft_cos_mean = 0.99586`）。
   - **HiFi-GAN Vocoder（CPU 8 线程 + AMX/BLAS）**：开启 `OMNI_VOC_BLAS=1` 后 p50 **`170.0 -> 109.9 ms`**，p95 **`204.8 -> 120.6 ms`**（波形 Pearson `corr = 0.99999991`, SNR `67.4 dB`）。
-- **VPM 视觉按需实测（`F1-1a`，M5 1-slice F16 overview）**：
-  - 按需加载约 **`244–264 ms`**（`+0.95–1.04 GiB`），安全边界卸载仅 **`3.9–4.4 ms`** 并即刻回收 **`~1.05–1.08 GiB`**；
-  - 单帧编码 `ms_vpm` 中位数约 **`260–289 ms`**；纯 Listen 1 fps 单元墙钟约 **`501 ms`（RTF `0.50`）**；`throttled`（1 帧/3s）含发声单元中位 **`966 ms`（RTF `0.97`）**；持续 `full` 1 fps 9 单元开启 `overlap_encode=1` 后总耗时 **`7,889 ms -> 7,158 ms`**（`-9.3%`），但单发声+带图单元自身墙钟约 **`1,100–1,231 ms`**，需靠 `P1-1`（VPM/子模块量化）或 `P0-1` 进一步压至稳定 `< 1.0 s`。
+- **VPM 视觉按需与自适应策略实测（`F1-1a` + `F1-1b`，M5 1-slice F16 overview）**：
+  - 按需加载约 **`244–278 ms`**（`+0.95–1.05 GiB`），安全边界卸载仅 **`3.8–4.9 ms`** 并即刻回收 **`~1.05–1.08 GiB`**（含无图闲置自动卸载 `3.76 ms / -1.08 GiB`、透明重载 `264 ms / +1.05 GiB`、压力 `serious` 卸载 `4.88 ms / -1.08 GiB`）；
+  - 干净负载下单帧编码 `ms_vpm` 中位数约 **`260–289 ms`**；纯 Listen 1 fps 单元墙钟约 **`501 ms`（RTF `0.50`）**；`throttled`（1 帧/3s）含发声单元中位 **`966 ms`（RTF `0.97`）**；持续 `full` 1 fps 9 单元开启 `overlap_encode=1` 后总耗时 **`7,889 ms -> 7,158 ms`**（`-9.3%`），但单发声+带图单元自身墙钟仍约 **`1,100–1,231 ms`**（发声期自动降频可减少带图发声单元占比，若需发声单帧稳定 `< 1.0 s` 仍依赖 `P1-1` 量化或 `P0-1` 流式流水线）。
 
 ### 1.3 已实测排除的负优化 / 已知陷阱（切勿盲目复启）
 
@@ -78,12 +78,12 @@
   3. 引入按量化等级验证的资产清单后缀策略，确保与 `model-files.hpp` 严格兼容校验。
 - **预期收益（估算）**：预计降低稳态内存 **`~1.0–1.5 GiB`**，同步缩短冷加载磁盘 I/O 与 Apple Silicon 统一内存带宽压力。
 
-#### `P1-2`：扩大异步流水线重叠面并解除 `--overlap-encode` 视觉互斥
-- **实测痛点**：目前 `--overlap-encode` 仅允许 CPU HiFi-GAN 与下一单元 APM 并行（10 分钟 trace 中仅出现 `73/938` 个 Metal/CPU 重叠点），且开启 `--overlap-encode` 时**禁止视觉输入**。
+#### `P1-2`：进一步扩大异步流水线重叠面
+- **实测痛点**：`F1-1a` 已验证 `libomni_duplex` 下 `overlap_encode=1` 可与视觉安全共存（APM+VPM Encode 与 CPU HiFi-GAN 声码器并行，9 单元总墙钟 `7,889 ms -> 7,158 ms`），但当前重叠窗口仍仅限于 CPU HiFi-GAN 阶段（10 分钟音频 trace 中仅出现 `73/938` 个 Metal/CPU 重叠点），且旧调试 CLI `run.cpp` 仍禁止 `--overlap-encode` 与视觉并用。
 - **优化方案**：
-  1. 在 `omni::Runtime` 既有的 `slot_lease`、`epoch` 与单线程原子提交保护下，将异步重叠扩展到通用 `Token2Wav` 与下一单元 `Encode`（同时包含 APM 与 VPM）。
-  2. 探索受租约门控的并发 `Encode/VPM -> LLM Prefill` 流水线衔接，消除 M2 启用 `1 fps` 视觉后单单元突破 1 秒实时 budget 的风险。
-- **预期收益（估算）**：在开启 1 fps 视觉帧条件下维持 `decision_p95_s < 1.0 s` 与 `follows_1s_p95 = true`。
+  1. 在 `omni::Runtime` 既有的 `slot_lease`、`epoch` 与单线程原子提交保护下，评估将重叠面扩展到更通用的 `Token2Wav` 与下一单元 `Encode(APM/VPM)` 及受租约门控的 `Prefill` 衔接。
+  2. 结合 `P1-1` 量化进一步压低发声期 `1 fps` 单单元尾延迟。
+- **预期收益（估算）**：进一步缩短发声期间持续 `1 fps` 的端到端墙钟并提升多模态吞吐余量。
 
 #### `P1-3`：TTS `generate_audio_tokens_local` 采样器复用与 Host 拷贝去重
 - **实测痛点**：上游 [omni.cpp](file:///Users/sakura/workspace/llama.cpp-omni/tools/omni/omni.cpp) `generate_audio_tokens_local` 在每个 TTS chunk 内部重复创建与销毁 `common_sampler`，并存在向 Host 同步拷贝 logits 的冗余开销。
@@ -126,8 +126,8 @@
 | [ ] | `P0-1` | **P0** | M1.5 单元内流式流水线（`LLM -> ConditionChunk -> TTS -> T2W`） | `first_pcm_s`（当前 `~1.80 s`） | `F0-2`（已完成） |
 | [ ] | `P0-2` | **P0** | HiFi-GAN Vocoder 上下文复用与非 BLAS 算子剖析 | `t2w_vocoder_ms`（当前 p50 `109.9 ms`） | 无 |
 | [ ] | `P0-3` | **P0** | Token2Mel DiT Metal 融合 / 步数 A/B / 分片 ANE 探索 | `t2w_mel_ms`（当前 p50 `161.61 ms`） | 无 |
-| [ ] | `P1-1` | **P1** | F16 子模块权重离线量化（Token2Wav / TTS / APM / VPM） | 稳态/峰值内存（当前 `3.6–4.88 GiB`） | `F1-1a` / `F2-2`（若内存受阻可提前） |
-| [ ] | `P1-2` | **P1** | 扩大异步流水线重叠面并解除 `--overlap-encode` 视觉互斥 | 带视觉下 `follows_1s_p95 = true` | `F1-1a`（视觉推流落地后） |
+| [ ] | `P1-1` | **P1** | F16 子模块权重离线量化（Token2Wav / TTS / APM / VPM） | 稳态/峰值内存（当前 `3.57–4.88 GiB`）与 `ms_vpm` | `F1-1a/b`（已完成；按 App 反馈拉动） |
+| [ ] | `P1-2` | **P1** | 扩大异步流水线重叠面（超出 CPU HiFi-GAN 窗口） | 持续 `1 fps` 发声期吞吐与 `follows_1s_p95` | `F1-1a`（已完成） |
 | [ ] | `P1-3` | **P1** | TTS `generate_audio_tokens_local` 采样器复用与拷贝去重 | `tts_ms` 均值与 P95 抖动 | 无 |
 | [ ] | `P1-4` | **P1** | 长会话滑窗因果重算（`PruneKv`）长尾尖峰优化 | 滑窗触发单次重算耗时（当前 default 水位约 `6.567 s`） | `F0-2`（已完成） |
-| [ ] | `P2-1` | **P2** | Helper <-> App 批量 `memcpy` 与 M2 图像帧零拷贝 IPC | Helper/App 帧传输 CPU 与延迟 | `F1-1a`（M2 图像帧通道稳定后） |
+| [ ] | `P2-1` | **P2** | Helper <-> App 批量 `memcpy` 与 M2 图像帧零拷贝 IPC | Helper/App 帧传输 CPU 与延迟 | `F1-1a`（已完成；按 App 实测拉动） |
