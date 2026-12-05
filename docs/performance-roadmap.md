@@ -27,6 +27,9 @@
 - **Token2Wav（当前最大单一耗时段，正常窗口总计 `~346.6 ms -> ~272 ms`）**：
   - **Token2Mel（Metal FP16）**：开启运行时 FP16（`OMNI_T2W_FP16=1`）+ 常驻 Flow Graph + `std::shared_ptr` 共享 `prompt_cache.gguf`，消除 `~270–280 ms` 尖峰并使 p50 从 `168.24 ms` 降至 **`161.61 ms`**（音质 `rms_ratio = 0.9990`, `log_stft_cos_mean = 0.99586`）。
   - **HiFi-GAN Vocoder（CPU 8 线程 + AMX/BLAS）**：开启 `OMNI_VOC_BLAS=1` 后 p50 **`170.0 -> 109.9 ms`**，p95 **`204.8 -> 120.6 ms`**（波形 Pearson `corr = 0.99999991`, SNR `67.4 dB`）。
+- **VPM 视觉按需实测（`F1-1a`，M5 1-slice F16 overview）**：
+  - 按需加载约 **`244–264 ms`**（`+0.95–1.04 GiB`），安全边界卸载仅 **`3.9–4.4 ms`** 并即刻回收 **`~1.05–1.08 GiB`**；
+  - 单帧编码 `ms_vpm` 中位数约 **`260–289 ms`**；纯 Listen 1 fps 单元墙钟约 **`501 ms`（RTF `0.50`）**；`throttled`（1 帧/3s）含发声单元中位 **`966 ms`（RTF `0.97`）**；持续 `full` 1 fps 9 单元开启 `overlap_encode=1` 后总耗时 **`7,889 ms -> 7,158 ms`**（`-9.3%`），但单发声+带图单元自身墙钟约 **`1,100–1,231 ms`**，需靠 `P1-1`（VPM/子模块量化）或 `P0-1` 进一步压至稳定 `< 1.0 s`。
 
 ### 1.3 已实测排除的负优化 / 已知陷阱（切勿盲目复启）
 

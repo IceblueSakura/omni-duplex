@@ -63,7 +63,7 @@
 
 ### P1：补齐 M2 / M3 Omni 核心多模态、音色与交互能力
 
-#### `F1-1a`（当前优先）：实时视觉推流 + VPM 按需加载/卸载 + 最小分级可行性验证
+#### `F1-1a`（已完成）：实时视觉推流 + VPM 按需加载/卸载 + 最小分级可行性验证
 - **目标**：先不强求一次性覆盖全部温控/电量产品策略与屏幕共享细节，而是快速打通内存级视觉推流、VPM 运行期动态加载/卸载与最小可行分级控制面，实测 Apple Silicon 上视觉编码延迟、内存涨落、卸载回收效果及 1 fps / 降频节拍极限，为后续产品细化提供真实数据依据。
 - **涉及模块**：[duplex.h](../include/omni/duplex.h)、[duplex-api.cpp](../integrations/llama-cpp-omni/duplex-api.cpp)、[engine.cpp](../integrations/llama-cpp-omni/engine.cpp)、[staged-kernels.inc](../integrations/llama-cpp-omni/staged-kernels.inc)、[main.cpp](../macos/Helper/main.cpp)、[ResidentHelperHost.swift](../macos/SessionHost/Sources/OmniSessionHost/ResidentHelperHost.swift)、[ResidentHelperProtocol.swift](../macos/SessionHost/Sources/OmniSessionHost/ResidentHelperProtocol.swift)。
 - **核心交付**：
@@ -139,7 +139,7 @@
 | [ ] | `F0-1` | **P0** | `minicpm-design` 接入强类型 Swift API 并闭环 M1 门 4–6 | 基线 `f184984`（已就绪） |
 | [x] | `F0-2` | **P0** | C++ 引擎与 Helper 协议落地 `KvInterleave.tla`（`ack_playback` + KV 回滚） | 无（已完成并复验） |
 | [x] | `F0-3` | **P0** | 补全 `closed.summary_metrics`、动态 `helper_footprint_bytes` 与加载进度 | 无（已完成并复验） |
-| [ ] | `F1-1a` | **P1（当前优先）** | 实时视觉推流（`kind=2` 内存图像）+ VPM 按需加载/卸载 + 最小分级可行性验证 | 无（已就绪，立即可验证极限） |
+| [x] | `F1-1a` | **P1** | 实时视觉推流（`kind=2` 内存图像）+ VPM 按需加载/卸载 + 最小分级可行性验证 | 无（已完成并完成 M5 实机极限实测） |
 | [ ] | `F1-1b` | **P1** | 产品级自动温控/电量降载策略、`ScreenCaptureKit` 与 `L1` 边界细化 | `F1-1a` 实测结果、`F0-1` |
 | [ ] | `F1-2` | **P1** | 动态音色切换与任意参考音频即时音色克隆（解除 `prompt_cache.gguf` 强绑定） | 无 |
 | [ ] | `F1-3` | **P1** | 高清多切片视觉、双工文本注入 `user_text` 与自动 VAD/Barge-in | `F0-2`（已完成）、`F1-1a` |
