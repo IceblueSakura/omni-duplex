@@ -22,16 +22,39 @@
       "inherits": "debug",
       "binaryDir": "${sourceDir}/build/asan",
       "cacheVariables": {"OMNI_SANITIZER": "address"}
+    },
+    {
+      "name": "tsan",
+      "displayName": "ThreadSanitizer",
+      "inherits": "debug",
+      "binaryDir": "${sourceDir}/build/tsan",
+      "cacheVariables": {"OMNI_SANITIZER": "thread"}
+    },
+    {
+      "name": "native",
+      "displayName": "Release native MiniCPM-o backend",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/native",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUILD_TESTING": "ON",
+        "OMNI_LLAMA_CPP_OMNI_SOURCE": "${sourceDir}/../llama.cpp-omni",
+        "ENABLE_COREML": "OFF"
+      }
     }
   ],
   "buildPresets": [
     {"name": "debug", "configurePreset": "debug"},
     {"name": "release", "configurePreset": "release"},
-    {"name": "asan", "configurePreset": "asan"}
+    {"name": "asan", "configurePreset": "asan"},
+    {"name": "tsan", "configurePreset": "tsan"},
+    {"name": "native", "configurePreset": "native"}
   ],
   "testPresets": [
     {"name": "debug", "configurePreset": "debug", "output": {"outputOnFailure": true}},
     {"name": "release", "configurePreset": "release", "output": {"outputOnFailure": true}},
-    {"name": "asan", "configurePreset": "asan", "output": {"outputOnFailure": true}}
+    {"name": "asan", "configurePreset": "asan", "output": {"outputOnFailure": true}},
+    {"name": "tsan", "configurePreset": "tsan", "output": {"outputOnFailure": true}},
+    {"name": "native", "configurePreset": "native", "output": {"outputOnFailure": true}}
   ]
 }

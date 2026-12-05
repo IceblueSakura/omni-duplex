@@ -68,7 +68,9 @@ install(TARGETS omni_runtime EXPORT omniRuntimeTargets
     LIBRARY DESTINATION lib
     RUNTIME DESTINATION bin
 )
-install(DIRECTORY include/ DESTINATION include)
+install(DIRECTORY include/ DESTINATION include
+    PATTERN "duplex.h" EXCLUDE
+)
 install(EXPORT omniRuntimeTargets NAMESPACE omni:: DESTINATION lib/cmake/omni_runtime)
 include(CMakePackageConfigHelpers)
 configure_package_config_file(

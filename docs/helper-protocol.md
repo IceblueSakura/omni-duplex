@@ -36,6 +36,14 @@ App 使用 `app-sandbox` 和 `files.user-selected.read-only` entitlement。用 `
 
 Helper 在无交互模式解析 bookmark，拒绝格式错误、无法解析或已过期的 bookmark，不回退到裸路径。成功后显式启动访问，保持到 bundle 销毁；加载失败、卸载或退出时结束访问。绝对路径本身不携带授权。验收应先启动 Helper，再选择目录，并在发送 bookmark 前结束 App 的授权：本机实测 App 仍持有选中目录的授权时，Helper 即使未收到 bookmark，也可能通过裸路径读取，不能用这一状态证明 IPC 授权有效。
 
+## 运行时性能调优环境变量
+
+原生后端默认自动启用以下性能优化，无需额外配置；如需做 A/B 对照或诊断回退，可通过环境开关控制：
+
+- `OMNI_VOC_THREADS`：覆盖 CPU HiFi-GAN 声码器后端的线程数（范围 `1..64`；未设置时使用 `BundleConfig.n_threads`）。
+- `OMNI_VOC_BLAS`：设为 `"0"` 时禁用 CPU HiFi-GAN 的 `GGML_BACKEND_DEVICE_TYPE_ACCEL` + BLAS(AMX) 调度器，回退纯 CPU 图计算。
+- `OMNI_T2W_FP16`：设为 `"0"` 时禁用 Token2Mel（FlowMatching 与 UpsampleEncoder）在 GPU/Metal 设备端加载期间的运行时 F32 → FP16 权重量化转换。
+
 ## 开发构建与复验
 
 ```sh

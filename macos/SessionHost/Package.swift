@@ -8,5 +8,9 @@ let package = Package(
         .executable(name: "omni-session-host", targets: ["SessionCLI"]),
         .executable(name: "omni-helper-check", targets: ["HelperCheck"]),
     ],
-    targets: [.target(name: "OmniSessionHost"), .executableTarget(name: "SessionCLI", dependencies: ["OmniSessionHost"]),
-              .executableTarget(name: "HelperCheck", dependencies: ["OmniSessionHost"])])
+    targets: [
+        .target(name: "OmniSessionHost"),
+        .executableTarget(name: "SessionCLI", dependencies: ["OmniSessionHost"]),
+        .executableTarget(name: "HelperCheck", dependencies: ["OmniSessionHost"]),
+        .testTarget(name: "OmniSessionHostTests", dependencies: ["OmniSessionHost"]),
+    ])

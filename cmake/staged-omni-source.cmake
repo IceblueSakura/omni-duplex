@@ -38,9 +38,7 @@ omni_replace_required(head [=[    std::sort(sorted_probs.begin(), sorted_probs.e
     std::vector<int> filtered_indices;
     float cum_prob = 0.0f;
     
-    for (const auto& p : sorted_probs) {]=] [=[    const int keep_k = std::min(num_tokens, std::max(top_k > 0 ? top_k : num_tokens, min_tokens_to_keep));
-    std::partial_sort(sorted_probs.begin(), sorted_probs.begin() + keep_k, sorted_probs.end(),
-                      [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& p : sorted_probs) {]=] [=[    const int keep_k = omni_tts_partial_sort_probs(sorted_probs, top_k, min_tokens_to_keep);
 
     // 3. Collect tokens within top_p and top_k, but keep at least min_tokens_to_keep
     std::vector<float> filtered_probs;
@@ -61,22 +59,8 @@ omni_replace_required(head [=[    for (int i = 0; i < num_audio_tokens; ++i) {
             sum += hidden_state[j] * row[j];
         }
         audio_logits[i] = sum;
-    }]=] [=[#ifdef __APPLE__
-    cblas_sgemv(CblasRowMajor, CblasNoTrans,
-                num_audio_tokens, hidden_size,
-                1.0f, head_code_w, hidden_size,
-                hidden_state, 1,
-                0.0f, audio_logits.data(), 1);
-#else
-    for (int i = 0; i < num_audio_tokens; ++i) {
-        const float * row = head_code_w + i * hidden_size;
-        float sum = 0.0f;
-        for (int j = 0; j < hidden_size; ++j) {
-            sum += hidden_state[j] * row[j];
-        }
-        audio_logits[i] = sum;
-    }
-#endif]=])
+    }]=]
+    "    omni_tts_head_code_matvec(head_code_w, hidden_state, audio_logits.data(), num_audio_tokens, hidden_size);")
 
 omni_replace_required(head
     "if (ctx_omni->duplex_mode && is_eos && !is_final_text_chunk) {"
@@ -108,37 +92,7 @@ string(SUBSTRING "${tail}" 0 ${begin} before_decode)
 string(SUBSTRING "${tail}" ${begin} ${length} decoder)
 string(SUBSTRING "${tail}" ${end} -1 after_decode)
 
-omni_replace_required(decoder "static bool duplex_do_decode(" [=[static void sample_duplex_token_only(struct common_sampler * smpl, struct omni_context * ctx_omni,
-                                     llama_token & token_id, std::string & piece) {
-    float * logits = llama_get_logits_ith(ctx_omni->ctx_llama, -1);
-    if (ctx_omni->duplex_mode && logits != nullptr) {
-        if (ctx_omni->special_token_listen >= 0) {
-            float listen_bias = (ctx_omni->listen_prob_scale - 1.0f) * 2.0f;
-            logits[ctx_omni->special_token_listen] += listen_bias;
-        }
-        if (ctx_omni->special_token_tts_pad >= 0) {
-            logits[ctx_omni->special_token_tts_pad] = -INFINITY;
-        }
-        if (ctx_omni->length_penalty != 1.0f && ctx_omni->special_token_turn_eos >= 0) {
-            float eos_logit = logits[ctx_omni->special_token_turn_eos];
-            if (eos_logit > 0) {
-                logits[ctx_omni->special_token_turn_eos] = eos_logit / ctx_omni->length_penalty;
-            } else {
-                logits[ctx_omni->special_token_turn_eos] = eos_logit * ctx_omni->length_penalty;
-            }
-        }
-    }
-    const llama_token id = common_sampler_sample(smpl, ctx_omni->ctx_llama, -1);
-    token_id = id;
-    common_sampler_accept(smpl, id, true);
-    if (llama_vocab_is_eog(llama_model_get_vocab(llama_get_model(ctx_omni->ctx_llama)), id)) {
-        piece = "</s>";
-    } else {
-        piece = common_token_to_piece(ctx_omni->ctx_llama, id);
-    }
-}
-
-static bool duplex_do_decode(]=])
+omni_replace_required(decoder "static bool duplex_do_decode(" "#include \"staged-omni-decode.inc\"\n\nstatic bool duplex_do_decode(")
 
 omni_replace_required(decoder "const std::string & debug_dir, int round_idx)"
     "const std::string & debug_dir, int round_idx, omni::staged::Decoded* output = nullptr, bool* end_of_turn = nullptr, bool force_listen = false, std::vector<std::int32_t>* deferred_tail = nullptr)")
@@ -185,67 +139,14 @@ omni_replace_required(decoder [=[        while (jl < step_size && !llm_finish
                && (!output || il + total_tokens_generated < max_tgt_len))
         {
             if (output && deferred_tail) {
-                llama_token sampled_token = 0;
-                std::string sampled_piece;
-                sample_duplex_token_only(ctx_omni->ctx_sampler, ctx_omni, sampled_token, sampled_piece);
-                total_tokens_generated++;
-
-                OmniTokenType token_type = get_token_type(ctx_omni, sampled_token);
-                if (token_type == OmniTokenType::TURN_EOS
-                    || token_type == OmniTokenType::TTS_EOS
-                    || token_type == OmniTokenType::EOS) {
-                    local_is_end_of_turn           = true;
-                    ctx_omni->current_turn_ended   = true;
-                    print_with_timestamp("Duplex decode: turn_eos (type=%d), wait for chunk_eos\n",
-                                         (int)token_type);
-                } else if (token_type == OmniTokenType::LISTEN) {
-                    if (!ctx_omni->slide_last_was_listen.load()) {
-                        local_is_end_of_turn = true;
-                        print_with_timestamp("Duplex decode: LISTEN after SPEAK, flush TTS\n");
-                    }
-                }
-
-                if (is_end_token(ctx_omni, sampled_token)) {
-                    deferred_tail->push_back(sampled_token);
-                    llm_finish = true;
-                    if (token_type == OmniTokenType::TURN_EOS
-                        || token_type == OmniTokenType::TTS_EOS
-                        || token_type == OmniTokenType::EOS) {
-                        ctx_omni->current_turn_ended = true;
-                    }
-                    if (token_type == OmniTokenType::LISTEN) {
-                        ctx_omni->ended_with_listen     = true;
-                        ctx_omni->slide_last_was_listen = true;
-                    } else {
-                        ctx_omni->slide_last_was_listen = false;
-                    }
-                    break;
-                }
-
-                if (is_valid_tts_token(sampled_token)) {
-                    float * hidden_states = nullptr;
-                    if (!eval_id_with_hidden(ctx_omni, params, sampled_token, &ctx_omni->n_past, hidden_states) ||
-                        hidden_states == nullptr) {
-                        std::free(hidden_states);
-                        return false;
-                    }
-                    std::unique_ptr<float, decltype(&std::free)> hidden_owner(hidden_states, std::free);
-                    chunk_token_ids.push_back(sampled_token);
-                    chunk_hidden_states.insert(chunk_hidden_states.end(),
-                                               hidden_states, hidden_states + llm_n_embd);
-                    jl++;
-                    current_chunk_tokens++;
-                    if (max_chunk_tokens > 0 && current_chunk_tokens >= max_chunk_tokens) {
-                        chunk_limit_reached = true;
-                    }
-                } else {
-                    if (!eval_id(ctx_omni, params, sampled_token, &ctx_omni->n_past)) {
-                        return false;
-                    }
-                }
-
-                response += sampled_piece;
-                continue;
+                const auto step = duplex_decode_staged_step(
+                    ctx_omni, params, llm_n_embd, max_chunk_tokens,
+                    total_tokens_generated, jl, current_chunk_tokens,
+                    llm_finish, local_is_end_of_turn, chunk_limit_reached,
+                    response, chunk_token_ids, chunk_hidden_states, deferred_tail);
+                if (step == OmniStagedDecodeStep::Continue) continue;
+                if (step == OmniStagedDecodeStep::Break) break;
+                return false;
             }]=])
 
 omni_replace_required(decoder [=[        // chunk 限制：强制补 <|chunk_eos|> token 结束本轮
@@ -315,4 +216,4 @@ omni_replace_required(decoder "{\n        std::lock_guard<std::mutex> lock(ctx_o
     "if (!output) {\n        std::lock_guard<std::mutex> lock(ctx_omni->text_mtx);")
 
 file(GENERATE OUTPUT "${staged_omni_source}" CONTENT
-    "#ifdef __APPLE__\n#define ACCELERATE_NEW_LAPACK\n#include <Accelerate/Accelerate.h>\n#endif\n#include \"staged-kernels.hpp\"\n#include <filesystem>\n#include <utility>\n${head}${generator}${before_decode}${decoder}${after_decode}\n#include \"staged-kernels.inc\"\n")
+    "#include \"staged-omni-tts.inc\"\n#include \"staged-kernels.hpp\"\n#include <filesystem>\n#include <utility>\n${head}${generator}${before_decode}${decoder}${after_decode}\n#include \"staged-kernels.inc\"\n")

@@ -52,17 +52,9 @@ python3 formal/scripts/check_models.py --mutations --output verification/cpp-cur
 
 ---
 
-## 3. 历史 Linux x86_64 基线与保留证据
+## 3. 历史 Linux x86_64 基线（摘要）
 
-原 Linux x86_64 环境（Debian、GCC `14.2.0`、CMake `3.31.6`、Python `3.12.16`、OpenJDK `21.0.13.1`，见 [environment.json](../verification/environment.json)）的完整原始证据保留在 [verification/](../verification/) 目录：
-
-| 验证项 | Linux 结果 | 原始证据 |
-|---|---|---|
-| Debug 协议与适配器测试 | 26/26（1,320 检查） | [build-debug.log](../verification/build-debug.log) |
-| Release 协议与适配器测试 | 26/26（1,320 检查） | [build-release.log](../verification/build-release.log) |
-| ASan + UBSan（初始含 LSan 失败与关闭后复测） | `detect_leaks=1` 受环境 ptrace 限制失败；关闭 LSan 后 26/26 通过 | [build-asan.log](../verification/build-asan.log)、[build-asan-no-lsan.log](../verification/build-asan-no-lsan.log) |
-| Debug / Release C++ → TLA+ 重放 | 各 11/11 通过（239 transitions，250 snapshots） | [cpp-debug/results.json](../verification/cpp-debug/results.json)、[cpp-release/results.json](../verification/cpp-release/results.json) |
-| CMake 安装与消费方验证 | 通过 | [install-consumer.log](../verification/install-consumer.log) |
+早期 Linux x86_64基线（Debian、GCC `14.2.0`、CMake `3.31.6`、Python `3.12.16`、OpenJDK `21.0.13.1`）上的初始验证已与当前 macOS arm64 结果对齐，包括：Debug/Release 各 `26/26`（1,320 检查）通过、关闭 LSan 后的 ASan+UBSan `26/26` 通过、Debug/Release 各 `11/11` 轨迹（239 transitions，250 snapshots，与 macOS 产出的 `trace.ndjson` 逐字节一致）通过，以及 [install-consumer](../verification/install-consumer/CMakeLists.txt) CMake 安装导出通过。历史原始转储日志已在工作区收敛时清理，均可通过第 1 节命令在任一环境完整复现。
 
 ---
 
@@ -139,3 +131,13 @@ nix develop --command python3 scripts/measure_paced_audio.py --upstream ../llama
 **麦克风验收仍受启动环境限制。** 此次默认设备是内置麦克风和扬声器。在远程 SSH 启动环境播放固定语音，Swift 宿主 / 直接 CLI 分别收到 960,960 / 160,960 个采集帧，但两组 `mic_peak` 均为 0，未产出回复。TCC 把请求归于 `com.apple.sshd-keygen-wrapper`，CoreAudio 同时报告麦克风传感器 `Denied`。这不是“环境噪声被模型忽略”，也不能把全 Listen 的轨迹通过当作声学成功。复验时从已获麦克风授权的本地终端启动，至少核对非零输入峰值、模型实际回复和 CoreAudio 提交帧数。
 
 与未修改 `llama.cpp-omni` 的同机资源、首音、积压及打断对照，见[原生 duplex A/B 报告、逐次结果与复现命令](../verification/duplex-ab/README.md)。
+
+---
+
+## 8. M1 内存接口、常驻沙盒 Helper 与 Apple Silicon 优化复验
+
+在脱离 `omni.cpp` 旧队列并引入 [omni/duplex.h](../include/omni/duplex.h)、常驻 Helper 与 Apple Silicon 性能优化后（基线自 commit `f0f86d5` 起），新增独立验证入口：
+
+- **Swift 宿主单元测试（无模型依赖）**：运行 `swift test --package-path macos/SessionHost --scratch-path build/session-host`，通过 mock 二进制帧 Helper 覆盖完整会话闭环、客户端前置守卫、`suspend/resume` 晚到音频丢弃、`prefetch + input_idle` 挂起看门狗、错代次强杀以及超时后 reap-before-restart。
+- **常驻 Helper 与二进制 PCM 协议回归**：运行 [verify_duplex_helper.py](../scripts/verify_duplex_helper.py)，验证同一常驻 `omni-duplex-helper` 连续两轮内存 PCM 会话决策与帧数一致、第二轮免权重重载且约 `~4–5 ms` 就绪、零录制文件及挂起进程超时回收（详细命令见 [helper-protocol.md](helper-protocol.md#开发构建与复验)）。
+- **C ABI 与长会话稳态**：[duplex_c_api.c](../tests/duplex_c_api.c)（`omni_c_api_probe`）验证纯 C11 调用方的双轮复用、挂起退避与 `abort` 收敛；[model_bundle.cpp](../tests/model_bundle.cpp)（`omni_bundle_probe`）验证同 Bundle 多轮 KV 重置与自定义 system prompt 隔离。

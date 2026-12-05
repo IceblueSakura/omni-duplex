@@ -1,0 +1,403 @@
+import Darwin
+import Foundation
+import XCTest
+@testable import OmniSessionHost
+
+@MainActor
+final class ResidentHelperHostTests: XCTestCase {
+    private var tempDirs: [URL] = []
+
+    override func tearDown() async throws {
+        for dir in tempDirs {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        tempDirs.removeAll()
+        try await super.tearDown()
+    }
+
+    private func makeMockHelper(mode: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omni-host-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        tempDirs.append(dir)
+
+        let scriptURL = dir.appendingPathComponent("mock-helper.py")
+        let script = """
+        #!/usr/bin/env python3
+        import json, os, struct, sys, time
+
+        MODE = \(String(reflecting: mode))
+
+        def send_frame(kind, payload):
+            hdr = struct.pack('<IB', len(payload) + 1, kind)
+            sys.stdout.buffer.write(hdr + payload)
+            sys.stdout.buffer.flush()
+
+        def send_ctrl(event, **fields):
+            body = {'v': 1, 'event': event}
+            body.update(fields)
+            send_frame(1, json.dumps(body, separators=(',', ':')).encode('utf-8'))
+
+        def send_audio(gen, seq, epoch, final, samples):
+            pcm = struct.pack('<' + f'{len(samples)}h', *samples)
+            hdr = struct.pack('<QQQI', gen, seq, epoch, 1 if final else 0)
+            send_frame(3, hdr + pcm)
+
+        def read_exact(n):
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = sys.stdin.buffer.read(n - len(buf))
+                if not chunk:
+                    return None
+                buf.extend(chunk)
+            return bytes(buf)
+
+        def next_frame():
+            hdr = read_exact(4)
+            if hdr is None:
+                return None
+            size = struct.unpack('<I', hdr)[0]
+            body = read_exact(size)
+            if body is None:
+                return None
+            return body[0], body[1:]
+
+        def main():
+            if len(sys.argv) != 2 or sys.argv[1] != '--stdio':
+                sys.exit(2)
+            send_ctrl('hello', capture_rate=16000, playback_rate=24000)
+            gen = 0
+            epoch = 1
+            admitted = 0
+            while True:
+                fr = next_frame()
+                if fr is None:
+                    sys.exit(0)
+                kind, body = fr
+                if kind == 2:
+                    g, seq, ep, flags = struct.unpack('<QQQI', body[:28])
+                    if MODE == 'bad_audio_identity':
+                        send_audio(g + 99, seq, ep, True, [100, -100, 200, -200])
+                        continue
+                    send_ctrl('stage', generation=g, unit_seq=seq, epoch=ep, stage='encode')
+                    send_ctrl('stage', generation=g, unit_seq=seq, epoch=ep, stage='llm')
+                    send_ctrl('decision', generation=g, unit_seq=seq, epoch=ep, decision='speak', text='ok')
+                    send_audio(g, seq, ep, True, [1234, -1234, 567, -567])
+                    admitted += 1
+                    continue
+
+                req = json.loads(body.decode('utf-8'))
+                op = req['op']
+                if op == 'load_bundle':
+                    send_ctrl('bundle_loading', stage='mapping')
+                    if MODE == 'hang_load':
+                        time.sleep(5.0)
+                        sys.exit(1)
+                    send_ctrl('bundle_ready', footprint_bytes=123456)
+                elif op == 'create_session':
+                    gen += 1
+                    epoch = 1
+                    admitted = 0
+                    send_ctrl('session_ready', generation=gen, session_id=req['session_id'], epoch=epoch)
+                    if MODE == 'prefetch_idle':
+                        send_ctrl('input_credit', generation=gen, session_id=req['session_id'],
+                                  next_unit_seq=1, epoch=epoch, prefetch=True)
+                        time.sleep(0.05)
+                        send_ctrl('input_idle', generation=gen, session_id=req['session_id'],
+                                  next_unit_seq=1, epoch=epoch)
+                    else:
+                        send_ctrl('input_credit', generation=gen, session_id=req['session_id'],
+                                  next_unit_seq=1, epoch=epoch, prefetch=False)
+                elif op == 'suspend':
+                    epoch += 1
+                    send_ctrl('suspending', generation=gen, session_id='s', epoch=epoch)
+                    if MODE == 'suspend_stale_audio':
+                        # Late audio arriving while .pausing/.suspended must be dropped by ResidentHelperHost
+                        send_audio(gen, 1, epoch, False, [111, -111])
+                    epoch += 1
+                    send_ctrl('suspended', generation=gen, session_id='s', epoch=epoch)
+                elif op == 'resume':
+                    send_ctrl('resumed', generation=gen, session_id='s', epoch=epoch)
+                    send_ctrl('input_credit', generation=gen, session_id='s',
+                              next_unit_seq=admitted + 1, epoch=epoch, prefetch=False)
+                elif op == 'finish':
+                    send_ctrl('closed', generation=gen, session_id='s', epoch=epoch,
+                              admitted=admitted, committed=admitted, aborted=False)
+                elif op == 'shutdown':
+                    send_ctrl('bye')
+                    sys.exit(0)
+
+        main()
+        """
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        var attrs = try FileManager.default.attributesOfItem(atPath: scriptURL.path)
+        attrs[.posixPermissions] = 0o755
+        try FileManager.default.setAttributes(attrs, ofItemAtPath: scriptURL.path)
+        return scriptURL
+    }
+
+    private func makeHostStream() -> (ResidentHelperHost, AsyncStream<ResidentHelperHost.Event>.Iterator) {
+        let (stream, continuation) = AsyncStream<ResidentHelperHost.Event>.makeStream()
+        let host = ResidentHelperHost { event in
+            continuation.yield(event)
+        }
+        return (host, stream.makeAsyncIterator())
+    }
+
+    private func waitControl(_ expected: String, _ cursor: inout AsyncStream<ResidentHelperHost.Event>.Iterator) async throws -> [String: Any] {
+        while let event = await cursor.next() {
+            switch event {
+            case .control(let fields):
+                if fields["event"] as? String == expected {
+                    return fields
+                }
+            case .audio:
+                continue
+            case .reaped(let status, let clean, let reason):
+                XCTFail("Unexpected reaped(status=\(status), clean=\(clean), reason=\(String(describing: reason))) while waiting for \(expected)")
+                throw CancellationError()
+            case .unresponsive(let reason):
+                XCTFail("Unexpected unresponsive(\(reason)) while waiting for \(expected)")
+                throw CancellationError()
+            }
+        }
+        XCTFail("Stream ended waiting for \(expected)")
+        throw CancellationError()
+    }
+
+    private func waitReaped(_ cursor: inout AsyncStream<ResidentHelperHost.Event>.Iterator) async throws -> (Int32, Bool, String?) {
+        while let event = await cursor.next() {
+            switch event {
+            case .reaped(let status, let clean, let reason):
+                return (status, clean, reason)
+            case .unresponsive(let reason):
+                XCTFail("Unexpected unresponsive(\(reason)) while waiting for reaped")
+                throw CancellationError()
+            case .control, .audio:
+                continue
+            }
+        }
+        XCTFail("Stream ended waiting for reaped")
+        throw CancellationError()
+    }
+
+    func testFullSessionRoundTrip() async throws {
+        let exe = try makeMockHelper(mode: "normal")
+        let host: ResidentHelperHost
+        var cursor: AsyncStream<ResidentHelperHost.Event>.Iterator
+        (host, cursor) = makeHostStream()
+        addTeardownBlock { await MainActor.run { host.terminate() } }
+
+        try host.launch(executable: exe, log: FileHandle.nullDevice, operationTimeout: 5)
+        _ = try await waitControl("hello", &cursor)
+
+        try host.send("load_bundle", fields: ["model_path": "/tmp/m.gguf", "reference_audio_path": "/tmp/r.wav"])
+        let ready = try await waitControl("bundle_ready", &cursor)
+        XCTAssertEqual(ready["footprint_bytes"] as? Int, 123456)
+
+        try host.send("create_session", fields: ["session_id": "unit-test-1"])
+        _ = try await waitControl("session_ready", &cursor)
+        _ = try await waitControl("input_credit", &cursor)
+
+        let pcm = Data(repeating: 0x01, count: 32000)
+        try host.pushPCM(pcm)
+
+        var sawDecision = false
+        var sawAudio: ResidentHelperHost.Audio?
+        while !(sawDecision && sawAudio != nil) {
+            guard let ev = await cursor.next() else {
+                return XCTFail("Stream ended before decision + audio")
+            }
+            switch ev {
+            case .control(let fields):
+                if fields["event"] as? String == "decision" {
+                    XCTAssertEqual(fields["decision"] as? String, "speak")
+                    XCTAssertEqual(fields["text"] as? String, "ok")
+                    sawDecision = true
+                }
+            case .audio(let audio):
+                sawAudio = audio
+            default:
+                XCTFail("Unexpected event: \(ev)")
+            }
+        }
+        XCTAssertEqual(sawAudio?.generation, 1)
+        XCTAssertEqual(sawAudio?.unitSeq, 1)
+        XCTAssertEqual(sawAudio?.epoch, 1)
+        XCTAssertEqual(sawAudio?.final, true)
+        XCTAssertEqual(sawAudio?.pcm16le.count, 8)
+
+        try host.send("finish")
+        let closed = try await waitControl("closed", &cursor)
+        XCTAssertEqual(closed["committed"] as? Int, 1)
+
+        try host.send("shutdown")
+        _ = try await waitControl("bye", &cursor)
+        let (status, clean, reason) = try await waitReaped(&cursor)
+        XCTAssertEqual(status, 0)
+        XCTAssertTrue(clean)
+        XCTAssertNil(reason)
+    }
+
+    func testClientPreconditionGuards() async throws {
+        let exe = try makeMockHelper(mode: "normal")
+        let host: ResidentHelperHost
+        var cursor: AsyncStream<ResidentHelperHost.Event>.Iterator
+        (host, cursor) = makeHostStream()
+        addTeardownBlock { await MainActor.run { host.terminate() } }
+
+        try host.launch(executable: exe, log: FileHandle.nullDevice, operationTimeout: 5)
+        _ = try await waitControl("hello", &cursor)
+
+        XCTAssertThrowsError(try host.send("create_session", fields: ["session_id": "s1"])) { err in
+            XCTAssertEqual(err as? ResidentHelperHost.Failure, .invalidState)
+        }
+
+        try host.send("load_bundle", fields: ["model_path": "/tmp/m.gguf", "reference_audio_path": "/tmp/r.wav"])
+        _ = try await waitControl("bundle_ready", &cursor)
+        try host.send("create_session", fields: ["session_id": "s1"])
+        _ = try await waitControl("session_ready", &cursor)
+        _ = try await waitControl("input_credit", &cursor)
+
+        let shortPCM = Data(count: 100)
+        XCTAssertThrowsError(try host.pushPCM(shortPCM)) { err in
+            XCTAssertEqual(err as? ResidentHelperHost.Failure, .invalidFrame)
+        }
+
+        let validPCM = Data(count: 32000)
+        try host.pushPCM(validPCM)
+        XCTAssertThrowsError(try host.pushPCM(validPCM)) { err in
+            XCTAssertEqual(err as? ResidentHelperHost.Failure, .missingCredit)
+        }
+
+        try host.send("finish")
+        _ = try await waitControl("closed", &cursor)
+        try host.send("shutdown")
+        _ = try await waitReaped(&cursor)
+    }
+
+    func testSuspendResumeAndPrefetchIdleTimerPause() async throws {
+        // Test prefetch + input_idle suspends watchdog even with tight timeout (0.2s)
+        let exeIdle = try makeMockHelper(mode: "prefetch_idle")
+        let host: ResidentHelperHost
+        var cursor: AsyncStream<ResidentHelperHost.Event>.Iterator
+        (host, cursor) = makeHostStream()
+        addTeardownBlock { await MainActor.run { host.terminate() } }
+
+        try host.launch(executable: exeIdle, log: FileHandle.nullDevice, operationTimeout: 0.2)
+        _ = try await waitControl("hello", &cursor)
+        try host.send("load_bundle", fields: ["model_path": "/tmp/m.gguf", "reference_audio_path": "/tmp/r.wav"])
+        _ = try await waitControl("bundle_ready", &cursor)
+        try host.send("create_session", fields: ["session_id": "idle-s"])
+        _ = try await waitControl("session_ready", &cursor)
+        let credit = try await waitControl("input_credit", &cursor)
+        XCTAssertEqual(credit["prefetch"] as? Bool, true)
+        _ = try await waitControl("input_idle", &cursor)
+
+        // Wait longer than operationTimeout; timer must remain paused after input_idle
+        try await Task.sleep(nanoseconds: 350_000_000)
+        try host.send("finish")
+        _ = try await waitControl("closed", &cursor)
+        try host.send("shutdown")
+        let (_, clean1, _) = try await waitReaped(&cursor)
+        XCTAssertTrue(clean1)
+
+        // Test suspend revokes credit, drops late audio during .pausing, and resume restores .active
+        let exePause = try makeMockHelper(mode: "suspend_stale_audio")
+        try host.launch(executable: exePause, log: FileHandle.nullDevice, operationTimeout: 5)
+        _ = try await waitControl("hello", &cursor)
+        try host.send("load_bundle", fields: ["model_path": "/tmp/m.gguf", "reference_audio_path": "/tmp/r.wav"])
+        _ = try await waitControl("bundle_ready", &cursor)
+        try host.send("create_session", fields: ["session_id": "pause-s"])
+        _ = try await waitControl("session_ready", &cursor)
+        _ = try await waitControl("input_credit", &cursor)
+
+        try host.send("suspend")
+        XCTAssertThrowsError(try host.pushPCM(Data(count: 32000))) { err in
+            XCTAssertEqual(err as? ResidentHelperHost.Failure, .missingCredit)
+        }
+
+        // waitControl fails if unexpected? No, waitControl skips audio frames; check explicitly no .audio is emitted before .suspended
+        var sawAudioWhilePausing = false
+        while let ev = await cursor.next() {
+            if case .audio = ev { sawAudioWhilePausing = true }
+            if case .control(let f) = ev, f["event"] as? String == "suspended" { break }
+        }
+        XCTAssertFalse(sawAudioWhilePausing)
+
+        try host.send("resume")
+        _ = try await waitControl("resumed", &cursor)
+        _ = try await waitControl("input_credit", &cursor)
+        try host.send("finish")
+        _ = try await waitControl("closed", &cursor)
+        try host.send("shutdown")
+        let (_, clean2, _) = try await waitReaped(&cursor)
+        XCTAssertTrue(clean2)
+    }
+
+    func testBadAudioIdentityForcesTermination() async throws {
+        let exe = try makeMockHelper(mode: "bad_audio_identity")
+        let host: ResidentHelperHost
+        var cursor: AsyncStream<ResidentHelperHost.Event>.Iterator
+        (host, cursor) = makeHostStream()
+        addTeardownBlock { await MainActor.run { host.terminate() } }
+
+        try host.launch(executable: exe, log: FileHandle.nullDevice, operationTimeout: 5)
+        _ = try await waitControl("hello", &cursor)
+        try host.send("load_bundle", fields: ["model_path": "/tmp/m.gguf", "reference_audio_path": "/tmp/r.wav"])
+        _ = try await waitControl("bundle_ready", &cursor)
+        try host.send("create_session", fields: ["session_id": "bad-audio"])
+        _ = try await waitControl("session_ready", &cursor)
+        _ = try await waitControl("input_credit", &cursor)
+
+        try host.pushPCM(Data(count: 32000))
+        let (status, clean, reason) = try await waitReaped(&cursor)
+        XCTAssertEqual(status, SIGKILL)
+        XCTAssertFalse(clean)
+        XCTAssertEqual(reason, "invalid_audio_identity")
+    }
+
+    func testWatchdogTimeoutAndReapBeforeRestart() async throws {
+        let exeHang = try makeMockHelper(mode: "hang_load")
+        let exeOk = try makeMockHelper(mode: "normal")
+        let host: ResidentHelperHost
+        var cursor: AsyncStream<ResidentHelperHost.Event>.Iterator
+        (host, cursor) = makeHostStream()
+        addTeardownBlock { await MainActor.run { host.terminate() } }
+
+        try host.launch(executable: exeHang, log: FileHandle.nullDevice, operationTimeout: 0.3)
+        _ = try await waitControl("hello", &cursor)
+        try host.send("load_bundle", fields: ["model_path": "/tmp/m.gguf", "reference_audio_path": "/tmp/r.wav"])
+
+        XCTAssertThrowsError(try host.launch(executable: exeOk, log: FileHandle.nullDevice, operationTimeout: 5)) { err in
+            XCTAssertEqual(err as? ResidentHelperHost.Failure, .busy)
+        }
+
+        let (status, clean, reason) = try await waitReaped(&cursor)
+        XCTAssertEqual(status, SIGKILL)
+        XCTAssertFalse(clean)
+        XCTAssertEqual(reason, "command_timeout")
+
+        try host.launch(executable: exeOk, log: FileHandle.nullDevice, operationTimeout: 5)
+        _ = try await waitControl("hello", &cursor)
+        try host.send("shutdown")
+        let (status2, clean2, reason2) = try await waitReaped(&cursor)
+        XCTAssertEqual(status2, 0)
+        XCTAssertTrue(clean2)
+        XCTAssertNil(reason2)
+    }
+}
+
+extension ResidentHelperHost.Failure: Equatable {
+    public static func == (lhs: ResidentHelperHost.Failure, rhs: ResidentHelperHost.Failure) -> Bool {
+        switch (lhs, rhs) {
+        case (.busy, .busy), (.invalidState, .invalidState), (.invalidFrame, .invalidFrame),
+             (.missingCredit, .missingCredit), (.backpressure, .backpressure):
+            return true
+        case (.pipe(let a), .pipe(let b)):
+            return a == b
+        default:
+            return false
+        }
+    }
+}

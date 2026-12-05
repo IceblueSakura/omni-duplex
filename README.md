@@ -42,7 +42,8 @@ flowchart LR
 | [后端接入契约](docs/backend-contract.md) | `BackendPort` 实现要求、任务身份校验、提交/完成语义、故障上报顺序、数据所有权与隔离态边界 |
 | [代码与规约映射](docs/spec-mapping.md) | C++ 事件、5 类 `Effect`、快照序列化格式与 `OmniDuplexRuntime.tla` 的映射 |
 | [macOS 宿主与会话接口](docs/session-protocol.md) | Swift 宿主控制独立推理进程、提前结束的尾音、限时强关、重启和无界面验收 |
-| [构建与验证记录](docs/verification.md) | macOS（Apple Clang + Metal 宿主机）与 Linux（GCC）上的全量测试、TLA+ 轨迹重放、模型检查及消费方验证结果 |
+| [常驻 Helper 与内存帧协议](docs/helper-protocol.md) | `libomni_duplex` 内存 C API、v1 二进制帧、`ResidentHelperHost` 与沙盒目录 bookmark 授权 |
+| [构建与验证记录](docs/verification.md) | macOS（Apple Clang + Metal 宿主机）与历史 Linux 基线上的测试、TLA+ 重放与 M5 验证结果 |
 | [形式化规约说明](formal/README.md) | 三份 TLA+ 规约（主运行时、KV 交错恢复、流式边界）、故障注入自检与独立运行方式 |
 
 ---
@@ -74,10 +75,16 @@ ctest --preset debug --output-on-failure
   --trace build/traces/interrupt_render.ndjson
 ```
 
-同样提供 `release` 与 `asan` 预设，以及 `-DOMNI_SANITIZER=thread`（TSan）配置。如需在无 Nix 环境下单独运行 TLA+ 校验，可先下载固定版本的 TLC 工具包：
+同样提供 `release`、`asan` 与 `tsan` 预设。如需在无 Nix 环境下单独运行 TLA+ 校验，可先下载固定版本的 TLC 工具包：
 
 ```bash
 python3 formal/scripts/download_tlc.py
+```
+
+在 macOS 上可运行脱离模型权重的 Swift 宿主协议单元测试：
+
+```bash
+swift test --package-path macos/SessionHost --scratch-path build/session-host
 ```
 
 ### 运行完整验证
@@ -101,9 +108,9 @@ python3 formal/scripts/check_models.py \
 ```bash
 UPSTREAM="$PWD/../llama.cpp-omni"
 MODEL="$PWD/../models/MiniCPM-o-4_5-gguf/MiniCPM-o-4_5-Q4_K_M.gguf"
-cmake -S . -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
-  -DOMNI_LLAMA_CPP_OMNI_SOURCE="$UPSTREAM" -DENABLE_COREML=OFF
-cmake --build build/native --target omni_audio_run omni_bundle_probe --parallel
+cmake --preset native
+cmake --build --preset native --parallel
+ctest --preset native --output-on-failure
 
 # 覆盖打断、损坏输入和跨输入流式合成；全部回放到 TLC。
 # 另验证默认不写文件、同一权重包连续创建内存 PCM 会话。
@@ -168,19 +175,25 @@ target_link_libraries(your_target PRIVATE omni::runtime)
 
 | 路径 | 职责 |
 |---|---|
-| [include/omni/](include/omni/)、[src/](src/) | C++20 控制内核、快照序列化、手动测试后端 |
-| [examples/](examples/)、[tests/](tests/) | 11 个协议场景演示驱动、`runtime_tests` 与 `adapter_tests` |
-| [docs/](docs/) | 架构、协议对齐、后端契约、规约映射与验证文档 |
+| [include/omni/](include/omni/)、[src/](src/) | C++20 控制内核、快照序列化、`libomni_duplex` C ABI 头文件与手动测试后端 |
+| [cmake/](cmake/) | `llama.cpp-omni` 锁定拉取、精简源码 overlay 锚点与 macOS Helper 重签打包脚本 |
+| [integrations/](integrations/) | 原生引擎适配器 `libomni_duplex`、`engine`/`duplex-api`/overlay `.inc` 与 `omni_audio_run` CLI |
+| [macos/](macos/) | 常驻沙盒 `omni-duplex-helper`、Swift `OmniSessionHost` 包及 XCTest 单元测试 |
+| [examples/](examples/)、[tests/](tests/) | 11 个协议场景演示驱动、`runtime_tests`、`adapter_tests`、fixture 与 C ABI 探针 |
+| [docs/](docs/) | 架构、协议对齐、后端契约、Helper 帧协议、规约映射与验证文档 |
 | [formal/](formal/) | 3 份 TLA+ 规约、配置矩阵、严格轨迹校验脚本与静态模型检查基线 |
-| [scripts/](scripts/) | C++ 真实执行轨迹的批量生成与 TLA+ 回归脚本 |
-| [verification/](verification/) | 可复核的 C++ 轨迹基线、独立安装消费方测试与构建日志 |
+| [scripts/](scripts/) | C++、原生音频、常驻 Helper 与定速会话的自动化验证脚本 |
+| [verification/](verification/) | 独立安装消费方测试（`install-consumer/`）与 M5 原生 A/B 对照基线（`duplex-ab/`） |
 
 ---
 
 ## 当前状态与后续路线
 
-- **已就绪**：单会话控制状态机、`ManualBackend` 测试替身、C++ → TLA+ 严格重放、macOS 与 Linux 控制内核基线，以及 MiniCPM-o 4.5 文件模式和 macOS 麦克风/播放闭环。
+- **已就绪**：
+  - 单会话控制状态机（含有限验证模式与生产滚动账本）、`ManualBackend` 测试替身、C++ → TLA+ 严格重放（11 场景全绿）；
+  - **M1 引擎解耦与沙盒进程架构**：独立编译的 `libomni_duplex`（[include/omni/duplex.h](include/omni/duplex.h)）、纯内存 `ModelBundle` + `DuplexSession`、turn 级滑窗 KV、真实 `Suspend / Resume`、per-unit `force_listen`、`overlap_encode`，以及 macOS 常驻沙盒 Helper（[omni-duplex-helper](macos/Helper/main.cpp) + [ResidentHelperHost](macos/SessionHost/Sources/OmniSessionHost/ResidentHelperHost.swift)）；
+  - **Apple Silicon 性能优化已合入主线**：APM KV 快照 + LLM system 前缀缓存（同一 Helper 第二轮会话约 4–5 ms 就绪）、Token2Mel 常驻图与缓存共享、LLM 融合预填充与延迟写 KV、TTS `Accelerate` `cblas_sgemv`、CPU HiFi-GAN BLAS/AMX 调度器及 Metal Token2Mel 运行时 FP16 权重转换，610 单元长会话已实测跟上 1s 实时节拍。
 - **下一步推进**（完整规范与验收门见 [需求与会话契约](docs/requirements-and-duplex-session.md)）：
-  1. **M1（macOS 全双工纯语音主线）**：脱离 `omni.cpp` 单 TU 与旧队列，落地纯内存 `ModelBundle` + `DuplexSession` C API（默认零落盘）、`Runtime` 滚动账本与 turn 级滑窗 KV、真实 `Suspend / Resume`、per-unit `force_listen` 及 `overlap_encode`，与独立沙盒化的 macOS App 音频宿主完成端到端闭环。
-  2. **M1.5 / M2（首音优化与多模态扩展）**：推进流式条件切片提前启动 TTS 压低首音；按“随话附一帧 → 1 fps 摄像头 / 屏幕共享”接入视觉与四档热降载；落地 [KvInterleave.tla](formal/specs/KvInterleave.tla) 未听输出 KV 回滚，并启动分拆后的 iOS 进程内真机验证。
+  1. **M1 收尾（C ABI 完备与 App 音频宿主联调）**：在 [duplex.h](include/omni/duplex.h) 与 Helper 协议补齐结构化 `UnitMetrics`（五阶段耗时 + RTF）及 `SessionConfig` 调参项（`max_new_speak_tokens_per_chunk`、`llm_temperature`、`tts_temperature`），与 `minicpm-design` macOS `AVAudioEngine + VoiceProcessingIO` 音频宿主完成 6 大 M1 验收门端到端联调。
+  2. **M1.5 / M2（首音优化与多模态扩展）**：推进流式条件切片提前启动 TTS 压低首音延迟；按“随话附一帧 → 1 fps 摄像头 / 屏幕共享”接入视觉与四档热降载；落地 [KvInterleave.tla](formal/specs/KvInterleave.tla) 未听输出 KV 回滚，并启动分拆后的 iOS 进程内真机验证。
   3. **M3（单工图文扩展与多后端合流）**：在同权重底座扩展 `TurnBasedSession`，重开传统文字/单图问答，并合流可替换计算后端（Metal / Core AI / LES）。
