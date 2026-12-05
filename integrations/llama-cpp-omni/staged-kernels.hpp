@@ -44,13 +44,20 @@ struct TokenEmbCache {
     std::vector<float> unit_emb;
     std::vector<float> unit_image_emb;
     std::vector<float> image_end_emb;
+    std::vector<float> slice_start_emb;
+    std::vector<float> slice_end_emb;
+    std::vector<float> newline_emb;
     int unit_pos = 0;
     int unit_image_pos = 0;
     int image_end_pos = 0;
+    int slice_start_pos = 0;
+    int slice_end_pos = 0;
+    int newline_pos = 0;
     std::unordered_map<std::int32_t, std::vector<float>> token_embs;
 
     bool valid() const {
-        return width > 0 && unit_pos > 0 && unit_image_pos > 0 && image_end_pos > 0;
+        return width > 0 && !unit_emb.empty() && !unit_image_emb.empty() && !image_end_emb.empty() &&
+               !slice_start_emb.empty() && !slice_end_emb.empty() && !newline_emb.empty();
     }
 };
 
@@ -64,7 +71,8 @@ void clear_native_session(omni_context*);
 void configure_native_session(omni_context*, const SessionConfig&);
 bool apm_save_kv_snapshot(audition_ctx*, int ref_tokens, ApmKvSnapshot& out);
 bool apm_restore_kv_snapshot(audition_ctx*, const ApmKvSnapshot& snap);
-bool load_token_emb_cache(omni_context*, TokenEmbCache& out);
+void load_token_emb_cache(omni_context*, TokenEmbCache& out);
+void llm_tokenize_literal(omni_context*, const std::string& text, std::vector<std::int32_t>& out);
 bool llm_prefill_text(omni_context*, const char*);
 bool llm_prefill_tokens(omni_context*, const std::vector<std::int32_t>& tokens);
 bool llm_prefill_embeddings(omni_context*, float*, int positions);

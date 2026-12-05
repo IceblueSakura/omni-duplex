@@ -80,6 +80,7 @@ final class ResidentHelperHostTests: XCTestCase {
                     sys.exit(0)
                 kind, body = fr
                 if kind == 2:
+                    assert MODE != 'unit', 'expected kind=4, got kind=2'
                     g, seq, ep, flags = struct.unpack('<QQQI', body[:28])
                     if MODE == 'vision':
                         assert (g, seq, ep, flags) == (gen, 1, epoch, 1)
@@ -102,6 +103,33 @@ final class ResidentHelperHostTests: XCTestCase {
                         send_ctrl('input_credit', generation=gen, session_id=sid, epoch=epoch,
                                   next_unit_seq=admitted + 1, prefetch=False)
                     continue
+
+                if MODE == 'unit':
+                    if kind != 1:
+                        assert kind == 4, f'expected kind=4, got {kind}'
+                        seq = admitted + 1
+                        if seq == 1:
+                            text = '细看'.encode('utf-8')
+                            expected = struct.pack('<QQQIIIII', gen, 1, epoch, 1, 4, 16000, 66000, 6)
+                            expected += struct.pack('<h', -1234) * 16000 + bytes([0x3b]) * 66000 + text
+                            metrics = {'ms_apm': 12.5, 'ms_llm_prefill': 18.0, 'vision_slices': 5}
+                        elif seq == 2:
+                            expected = struct.pack('<QQQIIIII', gen, 2, epoch, 0, 1, 0, 0, 15)
+                            expected += '请看右下角'.encode('utf-8')
+                            metrics = {'ms_llm_prefill': 15.0}
+                        else:
+                            assert seq == 3, f'unexpected push for unit {seq}'
+                            expected = struct.pack('<QQQIIIII', gen, 3, epoch, 0, 2, 0, 3, 0)
+                            expected += bytes([0x91, 0x8e, 0x42])
+                            metrics = {'ms_llm_prefill': 16.0, 'vision_slices': 3}
+                        assert body == expected, (seq, body[:44].hex(), expected[:44].hex(), len(body), len(expected))
+                        admitted += 1
+                        send_ctrl('decision', generation=gen, session_id=sid, unit_seq=seq, epoch=epoch,
+                                  decision='listen', text='', metrics=metrics)
+                        if seq < 3:
+                            send_ctrl('input_credit', generation=gen, session_id=sid, epoch=epoch,
+                                      next_unit_seq=seq + 1, prefetch=False)
+                        continue
 
                 req = json.loads(body.decode('utf-8'))
                 op = req['op']
@@ -130,9 +158,24 @@ final class ResidentHelperHostTests: XCTestCase {
                     assert loaded and not sid and 'generation' not in req and req['enabled'] is False
                     vision_loaded = False
                     send_ctrl('vision_state', vision_loaded=False, ms_transition=3.5, footprint_bytes=123100)
+                elif op == 'set_voice':
+                    assert MODE == 'voice' and loaded and not sid
+                    if req.get('reference_audio_path') == '/unreadable.wav':
+                        send_ctrl('rejected', op='set_voice', reason='unreadable WAV', generation=gen)
+                        continue
+                    expected = {'v': 1, 'op': 'set_voice', 'reference_audio_path': '/voice sample.wav'}
+                    source, metrics = 'default', {}
+                    if 'prompt_cache_path' in req:
+                        expected['prompt_cache_path'] = '/cache.gguf'
+                        source, metrics = 'prompt_cache', {'ms_transition': 1.5, 'footprint_bytes': 123200}
+                    if 'prompt_bundle_dir' in req:
+                        expected['prompt_bundle_dir'] = '/prompts'
+                        source, metrics = 'prompt_bundle', {'ms_transition': 2.5, 'footprint_bytes': 124200}
+                    assert req == expected and not ('prompt_cache_path' in req and 'prompt_bundle_dir' in req), req
+                    send_ctrl('voice_state', reference_audio_path=req['reference_audio_path'], prompt_source=source, **metrics)
                 elif op == 'create_session':
                     gen += 1
-                    epoch = 1
+                    epoch = 258 if MODE == 'unit' else 1
                     admitted = 0
                     sid = req['session_id']
                     if MODE == 'vision':
@@ -408,8 +451,24 @@ final class ResidentHelperHostTests: XCTestCase {
             XCTAssertEqual(err as? ResidentHelperHost.Failure, .invalidFrame)
         }
 
+        let invalidUnits: [(String, () throws -> Void)] = [
+            ("empty", { try host.pushUnit() }),
+            ("empty data", { try host.pushUnit(pcm16le: Data(), imageBytes: Data(), userText: "") }),
+            ("partial PCM", { try host.pushUnit(pcm16le: shortPCM, userText: "text") }),
+            ("oversized image", { try host.pushUnit(imageBytes: Data(count: 4 * 1024 * 1024 + 1)) }),
+            ("negative slice limit", { try host.pushUnit(maxSliceNums: -1, userText: "text") }),
+            ("too many slices", { try host.pushUnit(maxSliceNums: 10, userText: "text") }),
+            ("8193 UTF-8 bytes", { try host.pushUnit(userText: String(repeating: "界", count: 2731)) }),
+            ("embedded NUL", { try host.pushUnit(userText: "a\0b") }),
+        ]
+        for (name, push) in invalidUnits {
+            XCTAssertThrowsError(try push(), name) { err in
+                XCTAssertEqual(err as? ResidentHelperHost.Failure, .invalidFrame, name)
+            }
+        }
+
         let validPCM = Data(count: 32000)
-        try host.pushPCM(validPCM)
+        try host.pushPCM(validPCM) // Invalid kind=4 attempts did not consume the shared credit.
         XCTAssertThrowsError(try host.pushPCM(validPCM)) { err in
             XCTAssertEqual(err as? ResidentHelperHost.Failure, .missingCredit)
         }
@@ -418,6 +477,58 @@ final class ResidentHelperHostTests: XCTestCase {
         _ = try await waitControl("closed", &cursor)
         try host.send("shutdown")
         _ = try await waitReaped(&cursor)
+    }
+
+    func testPushUnitFramesAndSharedCredit() async throws {
+        typealias Host = ResidentHelperHost
+        let (host, start) = makeHostStream()
+        var cursor = start
+        addTeardownBlock { await MainActor.run { host.terminate() } }
+        try host.launch(executable: makeMockHelper(mode: "unit"), log: .standardError, operationTimeout: 5)
+        _ = try await waitControl("hello", &cursor)
+        XCTAssertThrowsError(try host.pushUnit(userText: "no session")) {
+            XCTAssertEqual($0 as? Host.Failure, .missingCredit)
+        }
+        try host.loadBundle(modelPath: URL(fileURLWithPath: "/model.gguf"), referenceAudio: URL(fileURLWithPath: "/voice.wav"))
+        _ = try await waitControl("bundle_ready", &cursor)
+        try host.createSession(.init(sessionId: "units", visionTier: .full))
+        _ = try await waitControl("input_credit", &cursor)
+
+        let pcm = Data((0..<16000).flatMap { _ in [UInt8(0x2e), UInt8(0xfb)] }) // -1234 PCM16LE
+        try host.pushUnit(pcm16le: pcm, imageBytes: Data(repeating: 0x3b, count: 66000), maxSliceNums: 4,
+                          userText: "细看", forceListen: true)
+        XCTAssertThrowsError(try host.pushPCM(pcm)) {
+            XCTAssertEqual($0 as? Host.Failure, .missingCredit)
+        }
+        let mixed = try await waitControl("decision", &cursor)
+        XCTAssertEqual(Host.ControlEvent.parse(mixed), .decision(generation: 1, sessionId: "units", epoch: 258,
+            unitSeq: 1, decision: .listen, text: "", kv: nil, metrics: .init(msApm: 12.5, msLlmPrefill: 18, visionSlices: 5)))
+        _ = try await waitControl("input_credit", &cursor)
+
+        try host.pushUnit(pcm16le: nil, userText: "请看右下角")
+        XCTAssertThrowsError(try host.pushUnit(userText: "no second credit")) {
+            XCTAssertEqual($0 as? Host.Failure, .missingCredit)
+        }
+        let textOnly = try await waitControl("decision", &cursor)
+        XCTAssertEqual(Host.ControlEvent.parse(textOnly), .decision(generation: 1, sessionId: "units", epoch: 258,
+            unitSeq: 2, decision: .listen, text: "", kv: nil, metrics: .init(msLlmPrefill: 15)))
+        _ = try await waitControl("input_credit", &cursor)
+
+        try host.pushUnit(pcm16le: nil, imageBytes: Data([0x91, 0x8e, 0x42]), maxSliceNums: 2, userText: "")
+        let imageOnly = try await waitControl("decision", &cursor)
+        XCTAssertEqual(Host.ControlEvent.parse(imageOnly), .decision(generation: 1, sessionId: "units", epoch: 258,
+            unitSeq: 3, decision: .listen, text: "", kv: nil, metrics: .init(msLlmPrefill: 16, visionSlices: 3)))
+        XCTAssertThrowsError(try host.pushUnit(userText: "still no credit")) {
+            XCTAssertEqual($0 as? Host.Failure, .missingCredit)
+        }
+
+        try host.finish()
+        let closed = try await waitControl("closed", &cursor)
+        XCTAssertEqual(closed["admitted"] as? Int, 3)
+        try host.shutdown()
+        let (status, clean, _) = try await waitReaped(&cursor)
+        XCTAssertEqual(status, 0)
+        XCTAssertTrue(clean)
     }
 
     func testSuspendResumeAndPrefetchIdleTimerPause() async throws {
@@ -687,6 +798,64 @@ final class ResidentHelperHostTests: XCTestCase {
         XCTAssertTrue(clean)
     }
 
+    func testVoiceProfilesRequireIdleBundleAndRoundTripOnWire() async throws {
+        typealias Host = ResidentHelperHost
+        let (host, start) = makeHostStream()
+        var cursor = start
+        addTeardownBlock { await MainActor.run { host.terminate() } }
+        try host.launch(executable: makeMockHelper(mode: "voice"), log: .standardError, operationTimeout: 5)
+        _ = try await waitControl("hello", &cursor)
+        let voice = URL(fileURLWithPath: "/voice sample.wav")
+        let cache = URL(fileURLWithPath: "/cache.gguf")
+        let bundle = URL(fileURLWithPath: "/prompts", isDirectory: true)
+        let remote = try XCTUnwrap(URL(string: "https://example.test/voice.wav"))
+        XCTAssertThrowsError(try host.setVoice(.init(referenceAudio: voice))) {
+            XCTAssertEqual($0 as? Host.Failure, .invalidState)
+        }
+        try host.loadBundle(modelPath: URL(fileURLWithPath: "/model.gguf"), referenceAudio: voice)
+        _ = try await waitControl("bundle_ready", &cursor)
+        let invalid: [Host.VoiceProfile] = [
+            .init(referenceAudio: voice, promptCache: cache, promptBundleDirectory: bundle),
+            .init(referenceAudio: remote), .init(referenceAudio: voice, promptCache: remote),
+            .init(referenceAudio: voice, promptBundleDirectory: remote),
+        ]
+        for profile in invalid {
+            XCTAssertThrowsError(try host.setVoice(profile)) { XCTAssertEqual($0 as? Host.Failure, .invalidState) }
+        }
+
+        let profiles: [(Host.VoiceProfile, String, Double?, UInt64?)] = [
+            (.init(referenceAudio: voice), "default", nil, nil),
+            (.init(referenceAudio: voice, promptCache: cache), "prompt_cache", 1.5, 123200),
+            (.init(referenceAudio: voice, promptBundleDirectory: bundle), "prompt_bundle", 2.5, 124200),
+        ]
+        for (profile, source, ms, bytes) in profiles {
+            try host.setVoice(profile)
+            let event = Host.Event.control(try await waitControl("voice_state", &cursor))
+            let detail = try XCTUnwrap(event.voiceDetail)
+            XCTAssertEqual(detail.referenceAudioPath, "/voice sample.wav")
+            XCTAssertEqual(detail.promptSource, source)
+            XCTAssertEqual(detail.transitionMs, ms)
+            XCTAssertEqual(detail.footprintBytes, bytes)
+            XCTAssertNil(event.decodedControl) // Existing exhaustive ControlEvent switches are unchanged.
+        }
+
+        try host.setVoice(.init(referenceAudio: URL(fileURLWithPath: "/unreadable.wav")))
+        try host.createSession(.init(sessionId: "voice"))
+        let rejected = try await waitControl("rejected", &cursor)
+        XCTAssertEqual(rejected["op"] as? String, "set_voice")
+        let ready = try await waitControl("session_ready", &cursor)
+        XCTAssertNil(Host.Event.control(ready).voiceDetail)
+        XCTAssertThrowsError(try host.setVoice(.init(referenceAudio: voice))) {
+            XCTAssertEqual($0 as? Host.Failure, .invalidState)
+        }
+        try host.finish()
+        _ = try await waitControl("closed", &cursor)
+        try host.shutdown()
+        let (status, clean, _) = try await waitReaped(&cursor)
+        XCTAssertEqual(status, 0)
+        XCTAssertTrue(clean)
+    }
+
     func testTypedSessionOptionsAndMetricsDecoding() async throws {
         typealias Control = ResidentHelperHost.ControlEvent
         let exe = try makeMockHelper(mode: "normal")
@@ -781,6 +950,7 @@ final class ResidentHelperHostTests: XCTestCase {
         XCTAssertEqual(decodedFinalMetrics?.msUnitWall, 320.0)
         XCTAssertEqual(decodedFinalMetrics?.pendingUnits, 0)
         XCTAssertEqual(decodedFinalMetrics?.rtf, 0.32)
+        XCTAssertNil(decodedFinalMetrics?.visionSlices) // Legacy Helpers omit this metric.
 
         try host.finish()
         let closed = try await waitControl("closed", &cursor)

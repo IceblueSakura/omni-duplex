@@ -12,6 +12,8 @@ extern "C" {
 #define OD_PCM_INPUT_HZ 16000
 #define OD_PCM_OUTPUT_HZ 24000
 #define OD_MAX_IMAGE_BYTES (4u * 1024u * 1024u)
+#define OD_MAX_TEXT_BYTES 8192u
+#define OD_MAX_VISION_SLICES 9
 #define OD_FORCE_LISTEN 1u
 
 typedef struct od_bundle od_bundle;
@@ -40,6 +42,15 @@ typedef struct od_bundle_options {
     void* progress_user_data;
     int32_t enable_vision; /* 0 (default) or 1 */
 } od_bundle_options;
+
+typedef struct od_voice_profile {
+    size_t struct_size;
+    const char* reference_audio_path; /* required absolute WAV path */
+    const char* prompt_cache_path;    /* optional absolute prompt_cache.gguf path; NULL = bundle default */
+    const char* prompt_bundle_dir;    /* optional absolute PromptBundle directory; mutually exclusive with prompt_cache_path */
+} od_voice_profile;
+
+od_voice_profile od_default_voice_profile(void);
 
 typedef enum od_vision_tier {
     OD_VISION_AUDIO_ONLY = 0, OD_VISION_THROTTLED = 1, OD_VISION_FULL = 2
@@ -99,11 +110,13 @@ enum od_metric_flags {
     OD_METRIC_UNIT_WALL   = 1u << 7,
     OD_METRIC_PENDING     = 1u << 8,
     OD_METRIC_RTF         = 1u << 9,
-    OD_METRIC_VISION_FRAME = 1u << 10
+    OD_METRIC_VISION_FRAME = 1u << 10,
+    OD_METRIC_VISION_SLICES = 1u << 11
 };
 
 typedef struct od_unit_metrics {
     uint32_t present;
+    int32_t vision_slices; /* encoded chunk count (overview + tiles); uses ABI padding before ms_apm */
     double ms_apm, ms_vpm, ms_llm_prefill, ms_llm_decode, ms_tts, ms_t2w_mel, ms_t2w_vocoder, ms_unit_wall;
     int32_t pending_units;
     int32_t vision_frame; /* od_vision_frame_status; uses existing ABI padding before rtf */
@@ -197,6 +210,10 @@ static inline od_session_options od_default_session_options(void) { return od_de
  * Only one live session may lease a bundle. */
 od_status od_bundle_open(const od_bundle_options*, od_bundle** out);
 od_status od_bundle_destroy(od_bundle*);
+/* Idle bundle only. Re-encodes reference WAV through APM and updates Token2Wav
+ * prompt source without reloading LLM/APM/TTS/Token2Wav weights. Zero disk writes.
+ * Optional out_transition_ms reports wall ms (0 on no-op). */
+od_status od_bundle_set_voice(od_bundle*, const od_voice_profile* profile, double* out_transition_ms);
 /* Idle bundle only. Optional timing is set to wall ms on change, 0 on no-op. */
 od_status od_bundle_set_vision(od_bundle*, int32_t enabled, double* out_transition_ms);
 od_status od_bundle_vision_loaded(const od_bundle*, int32_t* out_loaded);
@@ -205,9 +222,10 @@ od_status od_session_command(od_session*, od_command);
 od_status od_session_set_listen_prob_scale(od_session*, float scale);
 
 /* Sets requested tier/stride; adaptive rules may cap the effective tier.
- * If Encode owns VPM, returns
- * OD_AGAIN (accepted, timing 0); the latest valid request wins and is applied
- * by poll at Encode retirement. OD_VISION_STATE reports actual state, timing and
+ * If Encode owns VPM, or a request would unload VPM needed by a queued
+ * image-only unit, returns OD_AGAIN (accepted, timing 0). The latest valid
+ * request wins and is applied by poll at Encode retirement.
+ * OD_VISION_STATE reports actual state, timing and
  * diagnostic text on failure. Until then, vision_state reports the old state.
  * Effective stride is 0 for audio-only, 1 for full; only throttled uses stride. */
 od_status od_session_set_vision_tier(od_session*, od_vision_tier tier, int32_t stride, double* out_transition_ms);
@@ -238,6 +256,23 @@ od_status od_session_push(od_session*, uint64_t seq, uint64_t epoch,
 od_status od_session_push_media(od_session*, uint64_t seq, uint64_t epoch,
                                 const int16_t* pcm, size_t frames,
                                 const uint8_t* image_bytes, size_t image_size, uint32_t flags);
+
+typedef struct od_media_unit {
+    size_t struct_size;
+    const int16_t* pcm;
+    size_t pcm_frames;          /* 0 or OD_PCM_INPUT_FRAMES */
+    const uint8_t* image_bytes; /* optional JPEG/PNG */
+    size_t image_size;          /* <= OD_MAX_IMAGE_BYTES */
+    int32_t max_slice_nums;     /* 0 or 1 = overview only; 2..9 limits tiles, excluding the overview */
+    const char* user_text;      /* optional UTF-8 without NUL bytes, interpreted literally */
+    size_t user_text_size;      /* <= OD_MAX_TEXT_BYTES */
+    uint32_t flags;             /* OD_FORCE_LISTEN */
+} od_media_unit;
+
+od_media_unit od_default_media_unit(void);
+/* Same credit contract as od_session_push. Copies at least one supplied
+ * modality on admission. Image-only units require active vision. */
+od_status od_session_push_unit(od_session*, uint64_t seq, uint64_t epoch, const od_media_unit* unit);
 
 /* Drive the controller and deliver one event, or OD_AGAIN if none is ready.
  * Event pointers remain valid until the next successful poll or destroy. */

@@ -2,6 +2,35 @@ import CoreFoundation
 import Foundation
 
 extension ResidentHelperHost {
+    public struct VoiceProfile: Sendable, Equatable {
+        public var referenceAudio: URL
+        public var promptCache: URL?
+        public var promptBundleDirectory: URL?
+
+        public init(referenceAudio: URL, promptCache: URL? = nil, promptBundleDirectory: URL? = nil) {
+            self.referenceAudio = referenceAudio
+            self.promptCache = promptCache
+            self.promptBundleDirectory = promptBundleDirectory
+        }
+    }
+
+    public struct VoiceDetail: Sendable, Equatable {
+        public let referenceAudioPath: String
+        public let promptSource: String
+        public let transitionMs: Double?
+        public let footprintBytes: UInt64?
+
+        public static func parse(_ fields: [String: Any]) -> Self? {
+            guard jsonInt(fields["v"]) == 1, fields["event"] as? String == "voice_state",
+                  let path = fields["reference_audio_path"] as? String, path.hasPrefix("/"),
+                  let source = fields["prompt_source"] as? String,
+                  ["default", "prompt_cache", "prompt_bundle"].contains(source) else { return nil }
+            return Self(referenceAudioPath: path, promptSource: source,
+                        transitionMs: jsonDouble(fields["ms_transition"]),
+                        footprintBytes: jsonUInt64(fields["footprint_bytes"]))
+        }
+    }
+
     public enum VisionTier: String, Sendable, Equatable {
         case audioOnly = "audio_only"
         case throttled
@@ -198,6 +227,7 @@ extension ResidentHelperHost {
         public let pendingUnits: Int?
         public let rtf: Double?
         public let visionFrame: VisionFrameStatus?
+        public let visionSlices: Int?
 
         public init(
             msApm: Double? = nil,
@@ -210,7 +240,8 @@ extension ResidentHelperHost {
             msUnitWall: Double? = nil,
             pendingUnits: Int? = nil,
             rtf: Double? = nil,
-            visionFrame: VisionFrameStatus? = nil
+            visionFrame: VisionFrameStatus? = nil,
+            visionSlices: Int? = nil
         ) {
             self.msApm = msApm
             self.msVpm = msVpm
@@ -223,6 +254,7 @@ extension ResidentHelperHost {
             self.pendingUnits = pendingUnits
             self.rtf = rtf
             self.visionFrame = visionFrame
+            self.visionSlices = visionSlices
         }
     }
 
@@ -523,6 +555,12 @@ extension ResidentHelperHost.Event {
         return ResidentHelperHost.VisionDetail.parse(fields)
     }
 
+    /// Available for voice_state without adding a ControlEvent case.
+    public var voiceDetail: ResidentHelperHost.VoiceDetail? {
+        guard case .control(let fields) = self else { return nil }
+        return ResidentHelperHost.VoiceDetail.parse(fields)
+    }
+
     /// A consistent KV checkpoint, when present (including a quiescent interrupt).
     public var kvTelemetry: ResidentHelperHost.KvTelemetry? {
         guard case .control(let fields) = self else { return nil }
@@ -587,7 +625,8 @@ private func parseMetrics(_ value: Any?) -> ResidentHelperHost.UnitMetrics? {
         msUnitWall: jsonDouble(dict["ms_unit_wall"]),
         pendingUnits: jsonInt(dict["pending_units"]),
         rtf: jsonDouble(dict["rtf"]),
-        visionFrame: (dict["vision_frame"] as? String).flatMap(ResidentHelperHost.VisionFrameStatus.init(rawValue:))
+        visionFrame: (dict["vision_frame"] as? String).flatMap(ResidentHelperHost.VisionFrameStatus.init(rawValue:)),
+        visionSlices: jsonInt(dict["vision_slices"])
     )
 }
 

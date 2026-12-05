@@ -30,6 +30,12 @@ struct BundleConfig {
     int n_threads = 4;
 };
 
+struct VoiceProfile {
+    std::string reference_audio;
+    std::string prompt_cache_path; // empty selects the bundle's default unless prompt_bundle_dir is set
+    std::string prompt_bundle_dir;
+};
+
 struct SlidingWindow {
     int high_water_tokens = 0; // both zero selects defaults from the actual context size
     int low_water_tokens = 0;
@@ -52,16 +58,20 @@ struct UnitFlags {
 
 struct FileUnit {
     std::string wav;
-    std::string image; // optional overview for this input only
+    std::string image; // optional image for this input only
     UnitFlags flags;
+    int max_slice_nums = 1;
+    std::string user_text;
 };
 
 struct Encoded {
     std::vector<float> embedding;
-    int positions;
-    std::vector<float> overview;
-    double ms_apm = 0.0;
+    int positions = 0;
+    std::vector<std::vector<float>> vision_chunks; // overview, then tiles
+    std::optional<double> ms_apm;
     std::optional<double> ms_vpm;
+    std::string user_text;
+    std::vector<std::int32_t> user_text_tokens;
 };
 
 struct ConditionChunk {
@@ -122,6 +132,7 @@ public:
     ~ModelBundle();
     ModelBundle(const ModelBundle&) = delete;
     ModelBundle& operator=(const ModelBundle&) = delete;
+    bool set_voice(const VoiceProfile& profile); // idle only; returns whether the voice changed
     bool set_vision_loaded(bool enabled); // idle only; returns whether state changed
     bool vision_loaded() const;
 
@@ -142,7 +153,15 @@ public:
     void enter_epoch(std::uint64_t epoch);
     bool open_turn(std::uint64_t epoch) const; // only query after worker retirement
     Encoded encode(const FileUnit& input);
+#ifdef OMNI_SESSION_FIXTURE
+    // The model-free CLI fixture still supplies the legacy PCM-only seam.
     Encoded encode(const std::vector<std::int16_t>& input, const std::vector<std::uint8_t>& image_bytes = {});
+#else
+    Encoded encode(const std::vector<std::int16_t>& input, const std::vector<std::uint8_t>& image_bytes = {},
+                   int max_slice_nums = 1, std::string user_text = {});
+#endif
+    // Owner only, before dispatch and without an LLM writer. Returns KV after a capacity-driven slide.
+    std::optional<KvTelemetry> prepare_input_kv(Encoded& input, std::optional<KvTelemetry>* before_slide = nullptr);
     bool set_vision_loaded(bool enabled);
     bool vision_loaded() const;
     void set_listen_prob_scale(float scale); // serialize with decode
@@ -163,6 +182,7 @@ public:
     Pcm waveform(const Tokens& input, std::atomic_bool* vocoder_started);
 
 private:
+    std::optional<KvTelemetry> slide_kv(int target, std::optional<KvTelemetry>* before_slide);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

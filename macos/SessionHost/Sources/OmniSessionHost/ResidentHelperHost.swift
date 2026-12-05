@@ -88,6 +88,17 @@ import Foundation
                                         "reference_audio_path": referenceAudio.path])
     }
 
+    /// Select the voice for the next session. Wait for voiceDetail (or rejected) to confirm it.
+    public func setVoice(_ profile: VoiceProfile) throws {
+        guard profile.referenceAudio.isFileURL,
+              profile.promptCache?.isFileURL != false, profile.promptBundleDirectory?.isFileURL != false,
+              profile.promptCache == nil || profile.promptBundleDirectory == nil else { throw Failure.invalidState }
+        var fields: [String: Any] = ["reference_audio_path": profile.referenceAudio.path]
+        if let cache = profile.promptCache { fields["prompt_cache_path"] = cache.path }
+        if let bundle = profile.promptBundleDirectory { fields["prompt_bundle_dir"] = bundle.path }
+        try send("set_voice", fields: fields)
+    }
+
     /// Fields use the names in helper-protocol.md. The host supplies v/op and
     /// the current generation; callers do not pass process or session tokens.
     public func send(_ op: String, fields: [String: Any] = [:]) throws {
@@ -101,7 +112,7 @@ import Foundation
         switch (op, c.phase) {
         case ("get_status", _) where c.phase != .stopping: next = nil
         case ("load_bundle", .idle) where !c.loaded: next = .loading
-        case ("set_vision", .idle) where c.loaded: next = nil
+        case ("set_vision", .idle) where c.loaded, ("set_voice", .idle) where c.loaded: next = nil
         case ("unload_bundle", .idle) where c.loaded: next = .unloading
         case ("create_session", .idle) where c.loaded: next = .creating
         case ("shutdown", .idle): next = .stopping
@@ -144,6 +155,44 @@ import Foundation
         data.append(pcm16le)
         if let imageBytes { data.append(imageBytes) }
         enqueue(c, type: 2, payload: data)
+        c.credit = nil
+        arm(c, "operation_timeout")
+    }
+
+    public static let maxImageBytes = 4 * 1024 * 1024
+    public static let maxTextBytes = 8192
+    public static let maxVisionSlices = 9
+
+    /// Spend one input credit on a unit with at least one nonempty modality.
+    /// `maxSliceNums` is the tile limit; 0 and 1 select the overview only.
+    public func pushUnit(
+        pcm16le: Data? = nil,
+        imageBytes: Data? = nil,
+        maxSliceNums: Int = 1,
+        userText: String? = nil,
+        forceListen: Bool = false
+    ) throws {
+        let c = try writable()
+        let pcmSize = pcm16le?.count ?? 0, imageSize = imageBytes?.count ?? 0
+        let text = (userText ?? "").utf8, textSize = text.count
+        guard pcmSize == 0 || pcmSize == 32_000,
+              imageSize <= Self.maxImageBytes, (0...Self.maxVisionSlices).contains(maxSliceNums),
+              textSize <= Self.maxTextBytes, !text.contains(0),
+              pcmSize + imageSize + textSize > 0 else { throw Failure.invalidFrame }
+        guard c.phase == .active, let generation = c.generation, let credit = c.credit else { throw Failure.missingCredit }
+        var data = Data(capacity: 44 + pcmSize + imageSize + textSize)
+        Self.append(generation, to: &data)
+        Self.append(credit.sequence, to: &data)
+        Self.append(credit.epoch, to: &data)
+        Self.append(UInt32(forceListen ? 1 : 0), to: &data)
+        Self.append(UInt32(maxSliceNums), to: &data)
+        Self.append(UInt32(pcmSize / 2), to: &data)
+        Self.append(UInt32(imageSize), to: &data)
+        Self.append(UInt32(textSize), to: &data)
+        if let pcm16le { data.append(pcm16le) }
+        if let imageBytes { data.append(imageBytes) }
+        data.append(contentsOf: text)
+        enqueue(c, type: 4, payload: data)
         c.credit = nil
         arm(c, "operation_timeout")
     }
@@ -275,9 +324,13 @@ import Foundation
             if event["life"] as? String == "quarantined" { force(c, "quarantined") }
             else { c.phase = .idle; c.generation = nil; c.credit = nil; c.deadline?.cancel() }
         case "rejected":
-            if [.loading, .unloading, .creating].contains(c.phase) { c.phase = .idle; c.deadline?.cancel() }
+            // A bundle control may be queued immediately before create/unload.
+            // Its rejection is not a rejection of the subsequent lifecycle command.
+            if event["op"] as? String != "set_voice", [.loading, .unloading, .creating].contains(c.phase) {
+                c.phase = .idle; c.deadline?.cancel()
+            }
             if c.phase == .resuming && event["op"] as? String == "resume" { c.phase = .suspended; c.deadline?.cancel() }
-        case "runtime_params", "force_listen", "unit_metrics", "status", "playback_acked", "vision_state": break
+        case "runtime_params", "force_listen", "unit_metrics", "status", "playback_acked", "vision_state", "voice_state": break
         case "bye" where c.phase == .stopping: c.bye = true
         default: force(c, "unexpected_helper_event"); return
         }

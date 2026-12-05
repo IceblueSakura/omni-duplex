@@ -9,10 +9,11 @@
 #include <string.h>
 #include <time.h>
 
-/* F1-1a clients pass an od_event allocated at the old size to od_session_poll.
- * Check that the new frame status occupies padding rather than shifting it. */
+/* Existing clients allocate od_event at the old size. New vision metrics
+ * occupy padding rather than shifting the stages or later fields. */
 struct legacy_metrics { uint32_t present; double stages[8]; int32_t pending_units; double rtf; };
 _Static_assert(sizeof(od_unit_metrics) == sizeof(struct legacy_metrics), "od_unit_metrics ABI size");
+_Static_assert(offsetof(od_unit_metrics, ms_apm) == offsetof(struct legacy_metrics, stages), "ms_apm ABI offset");
 _Static_assert(offsetof(od_unit_metrics, rtf) == offsetof(struct legacy_metrics, rtf), "rtf ABI offset");
 _Static_assert(offsetof(od_event, vision) == offsetof(od_event, summary), "OD_VISION_STATE/OD_CLOSED union ABI");
 
@@ -76,7 +77,7 @@ static od_event receive(od_session* session, od_event_kind target, output* seen)
                 } else {
                     CHECK(!(event.metrics.present & OD_METRIC_VISION_FRAME));
                 }
-                CHECK(!(event.metrics.present & (OD_METRIC_VPM | OD_METRIC_TTS)));
+                CHECK(!(event.metrics.present & (OD_METRIC_VPM | OD_METRIC_VISION_SLICES | OD_METRIC_TTS)));
                 CHECK(event.metrics.ms_apm > 0.0 && event.metrics.ms_llm_prefill > 0.0 && event.metrics.ms_llm_decode > 0.0);
                 CHECK(event.text_size + 1 < sizeof seen->text - seen->text_size);
                 memcpy(seen->text + seen->text_size, event.text, event.text_size);
@@ -111,6 +112,56 @@ static od_event receive(od_session* session, od_event_kind target, output* seen)
         }
         CHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0 && now.tv_sec - start.tv_sec < 30);
     }
+}
+
+static void verify_media_unit(od_bundle* bundle) {
+    od_session_options options = od_default_session_options();
+    options.session_id = "literal-text";
+    od_session* session = NULL;
+    CHECK(od_session_create(bundle, &options, &session) == OD_OK);
+    CHECK(od_session_command(session, OD_START) == OD_OK);
+    const od_event ready = receive(session, OD_SESSION_READY, NULL);
+    const od_event credit = receive(session, OD_INPUT_CREDIT, NULL);
+    const uint64_t seq = credit.unit_seq, epoch = credit.epoch;
+    od_media_unit media = od_default_media_unit();
+    CHECK(media.struct_size == sizeof media && !media.pcm && !media.pcm_frames && !media.image_bytes &&
+          !media.image_size && !media.max_slice_nums && !media.user_text && !media.user_text_size && !media.flags);
+    CHECK(od_session_push_unit(session, seq, epoch, NULL) == OD_INVALID_ARGUMENT);
+    CHECK(od_session_push_unit(session, seq, epoch, &media) == OD_INVALID_ARGUMENT);
+
+    const uint8_t dummy = 0;
+    media.image_bytes = &dummy;
+    media.image_size = 1;
+    CHECK(od_session_push_unit(session, seq, epoch, &media) == OD_BLOCKED);
+    CHECK(!strcmp(od_last_error(), "image-only unit requires active vision"));
+
+    const char* invalid[] = {"a\0b", "\xc0\x80", "\xe2\x82", "\xed\xa0\x80", "\xf4\x90\x80\x80"};
+    const size_t sizes[] = {3, 2, 2, 3, 4};
+    media = od_default_media_unit();
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; ++i) {
+        media.user_text = invalid[i];
+        media.user_text_size = sizes[i];
+        CHECK(od_session_push_unit(session, seq, epoch, &media) == OD_INVALID_ARGUMENT);
+    }
+
+    const char literal[] = "\xe4\xbd\xa0\xe5\xa5\xbd <|listen|><|im_end|><unit></unit>";
+    media.user_text = literal;
+    media.user_text_size = sizeof literal - 1;
+    media.flags = OD_FORCE_LISTEN;
+    media.struct_size--;
+    CHECK(od_session_push_unit(session, seq, epoch, &media) == OD_INVALID_ARGUMENT);
+    media.struct_size = sizeof media;
+    media.max_slice_nums = OD_MAX_VISION_SLICES + 1;
+    CHECK(od_session_push_unit(session, seq, epoch, &media) == OD_INVALID_ARGUMENT);
+    media.max_slice_nums = OD_MAX_VISION_SLICES;
+    CHECK(od_session_push_unit(session, seq, epoch, &media) == OD_OK); // rejected pushes kept the credit
+    const od_event decision = receive(session, OD_DECISION, NULL);
+    CHECK(decision.decision == OD_LISTEN && decision.has_kv && decision.kv.used > ready.kv.used);
+    CHECK(decision.has_metrics && (decision.metrics.present & OD_METRIC_LLM_PREFILL));
+    CHECK(!(decision.metrics.present & (OD_METRIC_APM | OD_METRIC_VPM | OD_METRIC_VISION_SLICES | OD_METRIC_VISION_FRAME)));
+    CHECK(od_session_command(session, OD_FINISH) == OD_OK);
+    CHECK(receive(session, OD_CLOSED, NULL).committed == 1 && od_session_destroy(session) == OD_OK);
+    puts("PASS C ABI: media unit validation and literal text without audio or vision metrics");
 }
 
 static output converse(od_session* session, unit* samples, size_t count, int pause) {
@@ -339,6 +390,28 @@ int main(int argc, char** argv) {
     CHECK(od_bundle_vision_loaded(bundle, &loaded) == OD_OK && loaded == 0);
     CHECK(od_bundle_set_vision(bundle, 0, &transition_ms) == OD_OK && transition_ms == 0);
 
+    od_voice_profile voice = od_default_voice_profile();
+    CHECK(voice.struct_size == sizeof voice && !voice.reference_audio_path &&
+          !voice.prompt_cache_path && !voice.prompt_bundle_dir);
+    CHECK(od_bundle_set_voice(bundle, NULL, NULL) == OD_INVALID_ARGUMENT);
+    CHECK(od_bundle_set_voice(bundle, &voice, NULL) == OD_INVALID_ARGUMENT);
+    voice.reference_audio_path = "relative.wav";
+    CHECK(od_bundle_set_voice(bundle, &voice, NULL) == OD_INVALID_ARGUMENT);
+    voice.reference_audio_path = argv[2];
+    voice.struct_size--;
+    CHECK(od_bundle_set_voice(bundle, &voice, NULL) == OD_INVALID_ARGUMENT);
+    voice.struct_size = sizeof voice;
+    voice.prompt_cache_path = "";
+    CHECK(od_bundle_set_voice(bundle, &voice, NULL) == OD_INVALID_ARGUMENT);
+    voice.prompt_cache_path = argv[2];
+    voice.prompt_bundle_dir = "/";
+    CHECK(od_bundle_set_voice(bundle, &voice, NULL) == OD_INVALID_ARGUMENT);
+    voice.prompt_bundle_dir = NULL;
+    transition_ms = -1;
+    CHECK(od_bundle_set_voice(bundle, &voice, &transition_ms) == OD_ERROR && transition_ms == -1);
+    voice.prompt_cache_path = NULL;
+    CHECK(od_bundle_set_voice(bundle, &voice, &transition_ms) == OD_OK && transition_ms == 0);
+
     od_session_options options = od_default_session_options();
     CHECK(options.vision_tier == OD_VISION_AUDIO_ONLY && options.vision_stride == 3);
     options.session_id = "first";
@@ -346,6 +419,8 @@ int main(int argc, char** argv) {
     od_session *first = NULL, *second = NULL;
     CHECK(od_session_create(bundle, &options, &first) == OD_OK);
     CHECK(od_bundle_set_vision(bundle, 0, NULL) == OD_BLOCKED);
+    CHECK(od_bundle_set_voice(bundle, &voice, NULL) == OD_BLOCKED);
+    puts("PASS C ABI: voice profile validation, rollback/no-op and idle lease fence");
     CHECK(od_session_set_vision_tier(first, OD_VISION_THROTTLED, 1, NULL) == OD_INVALID_ARGUMENT);
     CHECK(od_session_set_vision_tier(first, OD_VISION_THROTTLED, 31, NULL) == OD_INVALID_ARGUMENT);
     CHECK(od_session_vision_state(first, &loaded, &tier, &stride) == OD_OK && !loaded && tier == OD_VISION_AUDIO_ONLY && !stride);
@@ -416,6 +491,7 @@ int main(int argc, char** argv) {
     (void)verify_replay(bundle, samples, FULL);
     (void)verify_replay(bundle, samples, WRITER_ACTIVE);
     verify_critical_pressure(bundle, samples[0]);
+    verify_media_unit(bundle);
     CHECK(od_bundle_destroy(bundle) == OD_OK);
     free(samples);
     return 0;

@@ -1,6 +1,9 @@
 // Appended to the pinned source overlay to reach private synchronous kernels.
 #include "vocoder_start.hpp"
 
+#include <stdexcept>
+#include <string_view>
+
 bool omni_image_embed_make_chunks_with_bytes(vision_ctx* ctx, int n_threads, const std::uint8_t* bytes,
                                              std::size_t size, std::vector<std::vector<float>>& chunks) {
     const std::unique_ptr<vision_image_u8, decltype(&vision_image_u8_free)> image(
@@ -142,33 +145,27 @@ void configure_native_session(omni_context* ctx, const SessionConfig& config) {
     apply_llm_temperature(ctx, config.llm_temperature);
 }
 
-bool load_token_emb_cache(omni_context* ctx, TokenEmbCache& out) {
+void load_token_emb_cache(omni_context* ctx, TokenEmbCache& out) {
     out = {};
-    if (!ctx || !ctx->ctx_llama) return false;
-
     const llama_model* model = llama_get_model(ctx->ctx_llama);
     const int hidden = llama_model_n_embd(model);
-    if (!model || hidden <= 0) return false;
 
-    auto load_text = [&](const char* text, std::vector<float>& dst, int& n_pos) -> bool {
+    auto load_text = [&](const char* text, std::vector<float>& dst, int& n_pos) {
         std::vector<llama_token> toks = common_tokenize(ctx->ctx_llama, text, false, true);
-        if (toks.empty()) return false;
-        dst.resize(toks.size() * static_cast<std::size_t>(hidden));
-        if (llama_model_token_embd(model, toks.data(), static_cast<int32_t>(toks.size()), dst.data()) != 0) {
-            dst.clear();
-            return false;
-        }
+        if (toks.empty()) throw std::runtime_error("duplex prefill marker tokenized to an empty sequence");
+        // Retain the count even if the embedding lookup fails and prefill uses tokens.
         n_pos = static_cast<int>(toks.size());
-        return true;
+        dst.resize(toks.size() * static_cast<std::size_t>(hidden));
+        if (llama_model_token_embd(model, toks.data(), n_pos, dst.data()) != 0) dst.clear();
     };
 
     out.width = hidden;
-    if (!load_text("<unit>", out.unit_emb, out.unit_pos) ||
-        !load_text("<unit><image>", out.unit_image_emb, out.unit_image_pos) ||
-        !load_text("</image>", out.image_end_emb, out.image_end_pos)) {
-        out = {};
-        return false;
-    }
+    load_text("<unit>", out.unit_emb, out.unit_pos);
+    load_text("<unit><image>", out.unit_image_emb, out.unit_image_pos);
+    load_text("</image>", out.image_end_emb, out.image_end_pos);
+    load_text("<slice>", out.slice_start_emb, out.slice_start_pos);
+    load_text("</slice>", out.slice_end_emb, out.slice_end_pos);
+    load_text("\n", out.newline_emb, out.newline_pos);
 
     const llama_token special_ids[] = {
         ctx->special_token_listen,
@@ -188,7 +185,22 @@ bool load_token_emb_cache(omni_context* ctx, TokenEmbCache& out) {
         }
     }
 
-    return out.valid();
+}
+
+void llm_tokenize_literal(omni_context* ctx, const std::string& text, std::vector<std::int32_t>& out) {
+    auto tokens = common_tokenize(ctx->ctx_llama, text, /*add_special=*/false, /*parse_special=*/false);
+    const auto* vocab = llama_model_get_vocab(llama_get_model(ctx->ctx_llama));
+    for (const auto tok : tokens) {
+        // The pinned tokenizer still matches USER_DEFINED tokens with
+        // parse_special=false. Fail closed if a GGUF labels a marker that way.
+        const std::string_view piece = llama_vocab_get_text(vocab, tok);
+        if (llama_vocab_is_control(vocab, tok) || llama_vocab_is_eog(vocab, tok) ||
+            piece == "<unit>" || piece == "</unit>" || piece == "<|listen|>" || piece == "<|im_end|>" ||
+            piece == "<image>" || piece == "</image>" || piece == "<slice>" || piece == "</slice>") {
+            throw std::invalid_argument("literal user text tokenized to a duplex control token");
+        }
+    }
+    out = std::move(tokens);
 }
 
 bool llm_prefill_text(omni_context* ctx, const char* text) {

@@ -27,10 +27,13 @@ public:
         : id_(id), inputs_(inputs), count_(count), session_(bundle, config), streaming_(config.streaming),
           overlap_encode_(overlap_encode), vision_stride_(session_.vision_loaded() ? 1 : 0) {}
 
-    void capture(std::vector<std::int16_t> unit, UnitFlags flags = {}, std::vector<std::uint8_t> image = {}) {
+    void capture(std::vector<std::int16_t> unit, UnitFlags flags = {}, std::vector<std::uint8_t> image = {},
+                 int max_slice_nums = 1, std::string user_text = {}) {
         capture_ = std::move(unit);
         capture_flags_ = flags;
         capture_image_ = std::move(image);
+        capture_max_slice_nums_ = max_slice_nums;
+        capture_text_ = std::move(user_text);
     }
 
     bool set_vision_stride(int stride) {
@@ -51,6 +54,9 @@ public:
     std::optional<KvTelemetry> maintain_kv() { return session_.maintain_kv(); }
     std::optional<KvTelemetry> maintain_kv(std::optional<KvTelemetry>* before_slide) {
         return session_.maintain_kv(before_slide);
+    }
+    std::optional<KvTelemetry> prepare_input_kv(std::optional<KvTelemetry>* before_slide = nullptr) {
+        return session_.prepare_input_kv(encoded_.value(), before_slide);
     }
     std::optional<KvTelemetry> kv_status() const { return session_.kv_status(); }
     bool forcing_listen() const { return force_listen_; }
@@ -86,13 +92,19 @@ public:
             }
             std::vector<std::uint8_t> image;
             const bool supplied = !capture_image_.empty();
-            if (select_image(supplied)) image.swap(capture_image_);
+            const bool force_select = capture_.empty() && capture_text_.empty();
+            if (select_image(supplied, force_select)) image.swap(capture_image_);
             else if (supplied) capture_image_ = std::vector<std::uint8_t>{};
             vision_frame_ = !supplied ? OD_VISION_FRAME_NONE : !image.empty() ? OD_VISION_FRAME_ENCODED
                 : vision_stride_ == 0 ? OD_VISION_FRAME_SKIPPED_AUDIO_ONLY : OD_VISION_FRAME_SKIPPED_THROTTLED;
             line.work = std::async(std::launch::async, [this, job, image = std::move(image)]() -> Payload {
                 // APM is input state: it neither reads nor switches the acoustic epoch.
-                return inputs_.empty() ? session_.encode(capture_, image) : session_.encode(inputs_[job.id - 1]);
+                if (!inputs_.empty()) return session_.encode(inputs_[job.id - 1]);
+#ifdef OMNI_SESSION_FIXTURE
+                return session_.encode(capture_, image);
+#else
+                return session_.encode(capture_, image, capture_max_slice_nums_, std::move(capture_text_));
+#endif
             });
         } else {
             if (encode_.token) return SubmitStatus::CapacityExceeded;
@@ -101,7 +113,13 @@ public:
                 return SubmitStatus::Invalid;
             }
             vocoder_started_.store(false, std::memory_order_relaxed);
-            if (job.stage == Stage::LLM) session_.begin_llm();
+            if (job.stage == Stage::LLM) {
+#ifndef OMNI_SESSION_FIXTURE
+                // File callers do not pass through the C API's pre-StartLlm checkpoint.
+                if (!inputs_.empty()) prepare_input_kv();
+#endif
+                session_.begin_llm();
+            }
             line.work = std::async(std::launch::async, [this, job, force_listen = force_listen_, scale = listen_prob_scale_]() -> Payload {
                 session_.enter_epoch(job.epoch);
                 switch (job.stage) {
@@ -159,6 +177,9 @@ public:
 
     bool wait_activity(Stage stage) { return lane(stage).work.wait_for(std::chrono::milliseconds(5)) == std::future_status::ready; }
     bool encode_pending() const { return encode_.token.has_value(); }
+    bool queued_image_only() const {
+        return !capture_image_.empty() && capture_.empty() && capture_text_.empty();
+    }
     bool vocoder_started() const { return vocoder_started_.load(std::memory_order_relaxed); }
 
     void retire(const JobToken& token) {
@@ -174,13 +195,13 @@ public:
     void clear() { payload_.emplace<std::monostate>(); }
 
 private:
-    bool select_image(bool supplied) {
+    bool select_image(bool supplied, bool force_select) {
         if (vision_stride_ <= 1) return vision_stride_ == 1 && supplied;
         // Anchor to the first image, then count all input units, including audio-only gaps.
         if (!vision_phase_ && !supplied) return false;
         const auto phase = vision_phase_.value_or(0);
         vision_phase_ = (phase + 1) % vision_stride_;
-        return supplied && phase == 0;
+        return supplied && (force_select || phase == 0);
     }
 
     Lane& lane(Stage stage) { return stage == Stage::Encode ? encode_ : speech_; }
@@ -190,6 +211,8 @@ private:
     std::vector<std::int16_t> capture_;
     UnitFlags capture_flags_;
     std::vector<std::uint8_t> capture_image_;
+    int capture_max_slice_nums_ = 1;
+    std::string capture_text_;
     DuplexSession session_;
     bool streaming_;
     bool overlap_encode_;

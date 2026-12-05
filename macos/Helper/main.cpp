@@ -31,10 +31,13 @@ namespace {
 using json = nlohmann::json;
 using Bytes = std::vector<std::uint8_t>;
 constexpr std::uint8_t control = 1, input_pcm = 2, output_pcm = 3;
+constexpr std::uint8_t input_unit = 4;
 constexpr std::size_t pcm_prefix = 28; // generation, seq, epoch, flags
+constexpr std::size_t unit_prefix = 44;
 constexpr std::size_t pcm_input_size = pcm_prefix + 2 * OD_PCM_INPUT_FRAMES;
 constexpr std::size_t max_control = 65536, max_output = 1024 * 1024;
-constexpr std::size_t max_input = 1 + pcm_input_size + OD_MAX_IMAGE_BYTES;
+constexpr std::size_t max_legacy_input = 1 + pcm_input_size + OD_MAX_IMAGE_BYTES;
+constexpr std::size_t max_input = 1 + unit_prefix + 2 * OD_PCM_INPUT_FRAMES + OD_MAX_IMAGE_BYTES + OD_MAX_TEXT_BYTES;
 
 std::optional<uint64_t> current_footprint_bytes() {
 #ifdef __APPLE__
@@ -83,6 +86,8 @@ public:
             if (pending_.size() >= sizeof(uint32_t)) {
                 const auto size = le<uint32_t>(pending_);
                 if (size == 0 || size > max_input) throw std::runtime_error("invalid Helper frame length");
+                if (size > max_legacy_input && pending_.size() > sizeof(uint32_t) &&
+                    pending_[sizeof(uint32_t)] != input_unit) throw std::runtime_error("invalid Helper frame length");
                 if (pending_.size() >= sizeof(uint32_t) + size) {
                     const auto first = pending_.begin() + sizeof(uint32_t), last = first + size;
                     Bytes frame(first, last);
@@ -177,6 +182,7 @@ json metrics_json(const od_unit_metrics& m) {
         constexpr std::array names{"none", "encoded", "skipped_throttled", "skipped_audio_only"};
         out["vision_frame"] = names.at(m.vision_frame);
     }
+    if (m.present & OD_METRIC_VISION_SLICES) out["vision_slices"] = m.vision_slices;
     return out;
 }
 
@@ -279,6 +285,46 @@ private:
         frames_.event("vision_state", std::move(fields));
     }
 
+    void receive_unit(std::span<const uint8_t> body) {
+        if (!session_ || body.size() < unit_prefix || le<uint64_t>(body) != generation_) {
+            reject("push_unit", "invalid media unit header or stale session generation");
+            return;
+        }
+        const auto max_slice_nums = le<uint32_t>(body, 28);
+        const auto pcm_frames = le<uint32_t>(body, 32);
+        const auto image_size = le<uint32_t>(body, 36);
+        const auto text_size = le<uint32_t>(body, 40);
+        const uint64_t expected = unit_prefix + uint64_t{pcm_frames} * 2 + image_size + text_size;
+        if (max_slice_nums > OD_MAX_VISION_SLICES || (pcm_frames != 0 && pcm_frames != OD_PCM_INPUT_FRAMES) ||
+            image_size > OD_MAX_IMAGE_BYTES || text_size > OD_MAX_TEXT_BYTES || body.size() != expected) {
+            reject("push_unit", "invalid media unit counts or length");
+            return;
+        }
+
+        od_media_unit unit = od_default_media_unit();
+        unit.flags = le<uint32_t>(body, 24);
+        unit.max_slice_nums = static_cast<int32_t>(max_slice_nums);
+        std::array<int16_t, OD_PCM_INPUT_FRAMES> pcm;
+        if (pcm_frames != 0) {
+            for (std::size_t i = 0; i < pcm.size(); ++i) pcm[i] = static_cast<int16_t>(le<uint16_t>(body, unit_prefix + i * 2));
+            unit.pcm = pcm.data();
+            unit.pcm_frames = pcm_frames;
+        }
+        const auto image_offset = unit_prefix + 2 * pcm_frames;
+        if (image_size != 0) {
+            const auto image = body.subspan(image_offset, image_size);
+            unit.image_bytes = image.data();
+            unit.image_size = image.size();
+        }
+        if (text_size != 0) {
+            const auto text = body.subspan(image_offset + image_size, text_size);
+            unit.user_text = reinterpret_cast<const char*>(text.data());
+            unit.user_text_size = text.size();
+        }
+        const auto seq = le<uint64_t>(body, 8), epoch = le<uint64_t>(body, 16);
+        checked("push_unit", od_session_push_unit(session_, seq, epoch, &unit));
+    }
+
     void receive(std::span<const uint8_t> frame) {
         const auto body = frame.subspan(1);
         if (frame.front() == input_pcm) {
@@ -293,6 +339,7 @@ private:
                                                         pcm.size(), image.data(), image.size(), le<uint32_t>(body, 24)));
             return;
         }
+        if (frame.front() == input_unit) { receive_unit(body); return; }
         if (frame.front() != control) { reject("", "unknown input frame type"); return; }
         if (body.size() > max_control) { reject("", "control frame exceeds 65536 bytes"); return; }
         const auto request = json::parse(body.begin(), body.end(), nullptr, false);
@@ -361,6 +408,24 @@ private:
             const auto result = od_bundle_set_vision(bundle_, request.at("enabled").get<bool>(), &ms);
             if (result == OD_OK) vision_state(ms);
             else checked(op, result);
+        } else if (op == "set_voice") {
+            if (!bundle_ || session_) { reject(op, "requires a loaded, idle bundle"); return; }
+            const auto reference = c_string(request.at("reference_audio_path").get<std::string>());
+            const auto cache = c_string(request.value("prompt_cache_path", std::string{}));
+            const auto directory = c_string(request.value("prompt_bundle_dir", std::string{}));
+            auto voice = od_default_voice_profile();
+            voice.reference_audio_path = reference.c_str();
+            if (request.contains("prompt_cache_path")) voice.prompt_cache_path = cache.c_str();
+            if (request.contains("prompt_bundle_dir")) voice.prompt_bundle_dir = directory.c_str();
+            double ms = 0;
+            const auto result = od_bundle_set_voice(bundle_, &voice, &ms);
+            if (result != OD_OK) { checked(op, result); return; }
+            const char* source = voice.prompt_bundle_dir ? "prompt_bundle" :
+                voice.prompt_cache_path ? "prompt_cache" : "default";
+            json fields{{"reference_audio_path", reference}, {"prompt_source", source}};
+            if (ms > 0) fields["ms_transition"] = ms;
+            add_footprint(fields);
+            frames_.event("voice_state", std::move(fields));
         } else if (op == "unload_bundle" || op == "shutdown") {
             if (session_) { reject(op, "close the active session first"); return; }
             if (bundle_) {

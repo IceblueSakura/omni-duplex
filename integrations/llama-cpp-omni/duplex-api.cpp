@@ -11,6 +11,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <string_view>
 #include <unordered_map>
 
 namespace {
@@ -100,6 +101,25 @@ template<class H, class F> od_status owned(H* handle, F&& fn) noexcept {
     if (!handle) return fail(OD_INVALID_ARGUMENT, "null handle");
     if (handle->owner != std::this_thread::get_id()) return fail(OD_WRONG_THREAD, "handle belongs to its creating thread");
     return protect(std::forward<F>(fn));
+}
+
+bool valid_user_text(std::string_view text) {
+    for (size_t i = 0; i < text.size();) {
+        const auto lead = static_cast<uint8_t>(text[i++]);
+        if (lead == 0) return false;
+        if (lead < 0x80) continue;
+        if (lead < 0xc2 || lead > 0xf4) return false;
+        const size_t rest = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+        if (text.size() - i < rest) return false;
+        // Exclude overlong forms, UTF-16 surrogates and values beyond U+10FFFF.
+        const auto first = static_cast<uint8_t>(text[i]);
+        if ((lead == 0xe0 && first < 0xa0) || (lead == 0xed && first >= 0xa0) ||
+            (lead == 0xf0 && first < 0x90) || (lead == 0xf4 && first >= 0x90)) return false;
+        for (size_t j = 0; j < rest; ++j) {
+            if ((static_cast<uint8_t>(text[i++]) & 0xc0) != 0x80) return false;
+        }
+    }
+    return true;
 }
 
 struct OwnedEvent {
@@ -197,6 +217,9 @@ struct od_session {
         if (out_ms) *out_ms = 0;
         if (!pending_vision) return OD_OK;
         if (backend->encode_pending()) return OD_AGAIN;
+        // An admitted image-only unit still needs VPM even if a request to
+        // disable vision arrives before its Encode dispatch (e.g. prefetch).
+        if (pending_vision->policy.detail().effective_stride == 0 && backend->queued_image_only()) return OD_AGAIN;
         const auto update = *std::exchange(pending_vision, std::nullopt);
         const auto before = vision.detail();
         double ms = 0;
@@ -328,11 +351,17 @@ struct od_session {
             if (!backend->encoded()) return;
             const auto& enc = *backend->encoded();
             auto& trace = traces.at(id);
-            trace.metrics.present |= OD_METRIC_APM;
-            trace.metrics.ms_apm = enc.ms_apm;
-            if (enc.ms_vpm && *enc.ms_vpm > 0) {
+            if (enc.ms_apm) {
+                trace.metrics.present |= OD_METRIC_APM;
+                trace.metrics.ms_apm = *enc.ms_apm;
+            }
+            if (enc.ms_vpm) {
                 trace.metrics.present |= OD_METRIC_VPM;
                 trace.metrics.ms_vpm = *enc.ms_vpm;
+            }
+            if (!enc.vision_chunks.empty()) {
+                trace.metrics.present |= OD_METRIC_VISION_SLICES;
+                trace.metrics.vision_slices = static_cast<int32_t>(enc.vision_chunks.size());
             }
             if (const auto frame = backend->vision_frame(); frame != OD_VISION_FRAME_NONE) {
                 trace.metrics.present |= OD_METRIC_VISION_FRAME;
@@ -407,6 +436,29 @@ struct od_session {
         }
     }
 
+    od_status admit_unit(uint64_t seq, uint64_t epoch, const od_media_unit& unit) {
+        if (credit != std::pair{seq, epoch}) return fail(OD_BLOCKED, "missing or stale input credit");
+        const auto admitted_at = Clock::now();
+        std::vector<int16_t> pcm;
+        if (unit.pcm_frames) pcm.assign(unit.pcm, unit.pcm + unit.pcm_frames);
+        std::vector<uint8_t> image;
+        if (unit.image_size) image.assign(unit.image_bytes, unit.image_bytes + unit.image_size);
+        std::string text;
+        if (unit.user_text_size) text.assign(unit.user_text, unit.user_text_size);
+        return execute([&] {
+            traces[seq] = {.started_at = admitted_at, .epoch = 0};
+            backend->capture(std::move(pcm), {.force_listen = (unit.flags & OD_FORCE_LISTEN) != 0},
+                             std::move(image), unit.max_slice_nums, std::move(text));
+            credit.reset();
+            apply(ev::AdmitInput{});
+            auto update = next_vision();
+            update.policy.admit(unit.image_size != 0, backend->vision_loaded());
+            pending_vision = update;
+            if (!first_admitted_at) first_admitted_at = admitted_at;
+            return OD_OK;
+        });
+    }
+
     bool grant(const State& state, bool prefetch) {
         if (state.life != Life::Active || finishing || state.admitted != state.committed ||
             state.admitted == std::numeric_limits<Id>::max() - 1) return false;
@@ -462,7 +514,15 @@ struct od_session {
         }
         if (!state.jobs.empty()) return false;
         for (const auto& event : enabled) {
-            if (std::holds_alternative<ev::StartEncode>(event) || std::holds_alternative<ev::StartLlm>(event) ||
+            if (std::holds_alternative<ev::StartLlm>(event)) {
+                std::optional<KvTelemetry> before_slide;
+                const auto kv = backend->prepare_input_kv(&before_slide);
+                observe_kv(before_slide);
+                observe_kv(kv);
+                apply(event);
+                return true;
+            }
+            if (std::holds_alternative<ev::StartEncode>(event) ||
                 std::holds_alternative<ev::StartTts>(event) || std::holds_alternative<ev::StartT2w>(event)) {
                 apply(event);
                 return true;
@@ -602,6 +662,14 @@ od_vision_policy od_default_vision_policy(void) {
     constexpr VisionPolicyConfig defaults;
     return {sizeof(od_vision_policy), defaults.auto_throttle_while_speaking, defaults.throttled_stride, defaults.idle_unload_units};
 }
+od_media_unit od_default_media_unit(void) {
+    od_media_unit unit{};
+    unit.struct_size = sizeof unit;
+    return unit;
+}
+od_voice_profile od_default_voice_profile(void) {
+    return {sizeof(od_voice_profile), nullptr, nullptr, nullptr};
+}
 BundleOptionsV1 od_default_bundle_options(void) {
     return legacy_defaults<BundleOptionsV1>(od_default_bundle_options_v2());
 }
@@ -637,6 +705,27 @@ od_status od_bundle_open(const od_bundle_options* options, od_bundle** out) {
 
 od_status od_bundle_destroy(od_bundle* bundle) {
     return owned(bundle, [&] { delete bundle; return OD_OK; });
+}
+
+od_status od_bundle_set_voice(od_bundle* bundle, const od_voice_profile* profile, double* out_transition_ms) {
+    return owned(bundle, [&] {
+        const auto opts = copy_options<sizeof(od_voice_profile)>(profile, od_default_voice_profile());
+        const auto absolute = [](const char* path) { return path && std::filesystem::path(path).is_absolute(); };
+        if (!absolute(opts.reference_audio_path) ||
+            (opts.prompt_cache_path && !absolute(opts.prompt_cache_path)) ||
+            (opts.prompt_bundle_dir && !absolute(opts.prompt_bundle_dir)) ||
+            (opts.prompt_cache_path && opts.prompt_bundle_dir)) {
+            return fail(OD_INVALID_ARGUMENT, "expected absolute voice paths and at most one prompt override");
+        }
+        const VoiceProfile voice{opts.reference_audio_path, opts.prompt_cache_path ? opts.prompt_cache_path : "",
+                                 opts.prompt_bundle_dir ? opts.prompt_bundle_dir : ""};
+        double ms;
+        try { ms = time_transition([&] { return bundle->weights.set_voice(voice); }); }
+        catch (const std::invalid_argument&) { throw; }
+        catch (const std::logic_error& error) { return fail(OD_BLOCKED, error.what()); }
+        if (out_transition_ms) *out_transition_ms = ms;
+        return OD_OK;
+    });
 }
 
 od_status od_bundle_set_vision(od_bundle* bundle, int32_t enabled, double* out_transition_ms) {
@@ -779,22 +868,35 @@ od_status od_session_push_media(od_session* session, uint64_t seq, uint64_t epoc
         if (image_size > OD_MAX_IMAGE_BYTES || (!image_bytes && image_size != 0)) {
             return fail(OD_INVALID_ARGUMENT, "expected at most 4 MiB of image bytes");
         }
-        if (session->credit != std::pair{seq, epoch}) return fail(OD_BLOCKED, "missing or stale input credit");
-        const auto admitted_at = Clock::now();
-        std::vector<int16_t> owned_pcm(pcm, pcm + frames);
-        std::vector<uint8_t> owned_image;
-        if (image_size) owned_image.assign(image_bytes, image_bytes + image_size);
-        return session->execute([&] {
-            session->traces[seq] = {.started_at = admitted_at, .epoch = 0};
-            session->backend->capture(std::move(owned_pcm), {.force_listen = (flags & OD_FORCE_LISTEN) != 0}, std::move(owned_image));
-            session->credit.reset();
-            session->apply(ev::AdmitInput{});
-            auto update = session->next_vision();
-            update.policy.admit(image_size != 0, session->backend->vision_loaded());
-            session->pending_vision = update;
-            if (!session->first_admitted_at) session->first_admitted_at = admitted_at;
-            return OD_OK;
-        });
+        return session->admit_unit(seq, epoch, {sizeof(od_media_unit), pcm, frames, image_bytes, image_size,
+                                                0, nullptr, 0, flags});
+    });
+}
+
+od_status od_session_push_unit(od_session* session, uint64_t seq, uint64_t epoch, const od_media_unit* unit) {
+    return owned(session, [&] {
+        if (session->quarantined) return OD_QUARANTINED;
+        if (!unit || unit->struct_size != sizeof(od_media_unit) || (unit->flags & ~OD_FORCE_LISTEN) ||
+            unit->max_slice_nums < 0 || unit->max_slice_nums > OD_MAX_VISION_SLICES) {
+            return fail(OD_INVALID_ARGUMENT, "invalid media unit size, flags, or max_slice_nums");
+        }
+        if (unit->pcm_frames && (!unit->pcm || unit->pcm_frames != OD_PCM_INPUT_FRAMES)) {
+            return fail(OD_INVALID_ARGUMENT, "expected zero or one PCM16 unit");
+        }
+        if (unit->image_size > OD_MAX_IMAGE_BYTES || (unit->image_size && !unit->image_bytes)) {
+            return fail(OD_INVALID_ARGUMENT, "expected at most 4 MiB of image bytes");
+        }
+        if (unit->user_text_size > OD_MAX_TEXT_BYTES || (unit->user_text_size &&
+            (!unit->user_text || !valid_user_text({unit->user_text, unit->user_text_size})))) {
+            return fail(OD_INVALID_ARGUMENT, "expected at most 8192 bytes of UTF-8 user text without NUL");
+        }
+        if (!unit->pcm_frames && !unit->user_text_size) {
+            if (!unit->image_size) return fail(OD_INVALID_ARGUMENT, "empty media unit");
+            if (!session->vision.detail().effective_stride) {
+                return fail(OD_BLOCKED, "image-only unit requires active vision");
+            }
+        }
+        return session->admit_unit(seq, epoch, *unit);
     });
 }
 
