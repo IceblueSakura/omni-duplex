@@ -91,8 +91,28 @@ class Helper:
         require(closed['admitted'] == closed['committed'] == len(inputs) and not closed['aborted'], 'session did not drain')
         events = [e for e in self.seen if e.get('generation') == generation]
         decisions = [(e['unit_seq'], e['decision'], e['text']) for e in events if e['event'] == 'decision']
+        decision_events = [e for e in events if e['event'] == 'decision']
+        unit_metrics_events = [e for e in events if e['event'] == 'unit_metrics']
         audio = [e for e in events if e['event'] == 'audio_pcm']
         require([e[0] for e in decisions] == list(range(1, len(inputs) + 1)), 'decision sequence mismatch')
+        require(all(
+            isinstance(e.get('metrics'), dict)
+            and e['metrics'].get('ms_apm', 0) > 0
+            and e['metrics'].get('ms_llm_prefill', 0) > 0
+            and e['metrics'].get('ms_llm_decode', 0) > 0
+            and 'ms_vpm' not in e['metrics']
+            and 'ms_tts' not in e['metrics']
+            for e in decision_events
+        ), 'invalid decision metrics payload')
+        require(any(
+            isinstance(e.get('metrics'), dict)
+            and e['metrics'].get('ms_tts', 0) > 0
+            and e['metrics'].get('ms_t2w_mel', 0) > 0
+            and e['metrics'].get('ms_t2w_vocoder', 0) > 0
+            and e['metrics'].get('ms_unit_wall', 0) > 0
+            and e['metrics'].get('rtf', 0) > 0
+            for e in unit_metrics_events
+        ), 'missing speaking unit_metrics payload')
         require(any(e['nonzero'] for e in audio) and all(e['epoch'] == credit['epoch'] for e in audio), 'no fresh audible PCM')
         frames = sum(e['frames'] for e in audio)
         print(f'PASS {label}: generation={generation} ready_ms={ready_ms:.1f}, {frames} PCM frames', flush=True)
@@ -128,6 +148,9 @@ async def run(args):
             loaded = await client.receive('bundle_ready')
             require(loaded['footprint_bytes'] > 0, 'missing Helper footprint')
             inputs = fixtures(assets)
+            await client.send('create_session', session_id='bad-tuning', llm_temperature=-1.0)
+            bad = await client.receive('rejected')
+            require(bad['op'] == 'create_session', f'expected rejected create_session: {bad}')
             generation, decisions, frames = await client.converse('first', inputs, pause=True)
             next_gen, next_decisions, next_frames = await client.converse('second', inputs, old_generation=generation)
             require(next_gen > generation and decisions == next_decisions and frames == next_frames, 'bundle reuse changed output')

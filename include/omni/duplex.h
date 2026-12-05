@@ -40,6 +40,10 @@ typedef struct od_session_options {
     int32_t kv_high_water;     /* both zero selects automatic watermarks */
     int32_t kv_low_water;
     int32_t overlap_encode;    /* 0 or 1 (default); at most one prefetched input */
+    float listen_prob_scale;                /* [0, 8], default 1.0 */
+    int32_t max_new_speak_tokens_per_chunk; /* 1..32, default 26 */
+    float llm_temperature;                  /* [0, 2], default 0.8 */
+    float tts_temperature;                  /* [0, 2], default 0.8 */
 } od_session_options;
 
 typedef enum od_command {
@@ -49,8 +53,29 @@ typedef enum od_command {
 
 typedef enum od_event_kind {
     OD_SESSION_READY, OD_INPUT_CREDIT, OD_STAGE, OD_DECISION, OD_AUDIO_PCM,
-    OD_INTERRUPTED, OD_SUSPENDED, OD_RESUMED, OD_CLOSED, OD_FAULTED, OD_INPUT_IDLE, OD_FORCE_LISTEN_CHANGED
+    OD_INTERRUPTED, OD_SUSPENDED, OD_RESUMED, OD_CLOSED, OD_FAULTED, OD_INPUT_IDLE, OD_FORCE_LISTEN_CHANGED,
+    OD_UNIT_METRICS
 } od_event_kind;
+
+enum od_metric_flags {
+    OD_METRIC_APM         = 1u << 0,
+    OD_METRIC_VPM         = 1u << 1,
+    OD_METRIC_LLM_PREFILL = 1u << 2,
+    OD_METRIC_LLM_DECODE  = 1u << 3,
+    OD_METRIC_TTS         = 1u << 4,
+    OD_METRIC_T2W_MEL     = 1u << 5,
+    OD_METRIC_T2W_VOCODER = 1u << 6,
+    OD_METRIC_UNIT_WALL   = 1u << 7,
+    OD_METRIC_PENDING     = 1u << 8,
+    OD_METRIC_RTF         = 1u << 9
+};
+
+typedef struct od_unit_metrics {
+    uint32_t present;
+    double ms_apm, ms_vpm, ms_llm_prefill, ms_llm_decode, ms_tts, ms_t2w_mel, ms_t2w_vocoder, ms_unit_wall;
+    int32_t pending_units;
+    double rtf;
+} od_unit_metrics;
 
 typedef enum od_stage { OD_ENCODE, OD_LLM, OD_TTS, OD_TOKEN2WAV } od_stage;
 typedef enum od_decision { OD_LISTEN, OD_SPEAK, OD_LISTEN_WITH_TAIL } od_decision;
@@ -78,6 +103,8 @@ typedef struct od_event {
     int32_t aborted;             /* OD_CLOSED after an explicit abort */
     int32_t force_listen;        /* OD_FORCE_LISTEN_CHANGED */
     od_status fault;              /* OD_FAULTED: OD_ERROR or OD_QUARANTINED */
+    int32_t has_metrics;
+    od_unit_metrics metrics;
 } od_event;
 
 od_bundle_options od_default_bundle_options(void);

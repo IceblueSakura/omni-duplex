@@ -6,7 +6,8 @@
 
 - Bundle 与会话句柄由创建它们的线程独占。加载权重、创建会话、KV 清理在该线程同步执行；`od_session_poll` 不等在途推理任务，正常无事件返回 `OD_AGAIN`。一个 poll 最多推进一次控制转移，出队和音频提交仍是不同的转移。
 - `od_session_push` 仅接收当前 `OD_INPUT_CREDIT` 的 `unit_seq`、`epoch` 和一秒单声道 PCM16，并复制输入。取消或暂停会撤销未使用许可。CPU 声码器期间最多允许一个前取单元，关闭重叠时只在上一单元结算后给许可。
-- `OD_AUDIO_PCM` 仅在 `AudioAccepted` 后交付，样本属于独立缓冲；指针和决策正文**借用到下一次成功的 poll 或销毁**，异步接收方须先复制。KV 字段仅在 `has_kv` 时有效；当前没有阶段耗时字段，不用零值填充。
+- `OD_AUDIO_PCM` 仅在 `AudioAccepted` 后交付，样本属于独立缓冲；指针和决策正文**借用到下一次成功的 poll 或销毁**，异步接收方须先复制。KV 与 `od_unit_metrics` 字段仅在各自的 `has_kv` / `has_metrics` 为非零时有效；未执行的阶段按 `od_unit_metrics.present` 位掩码省略，绝不填充假 `0`。
+- `OD_DECISION` 随 `has_metrics` 交付已完成的前置阶段耗时（`ms_apm`、`ms_vpm?`、`ms_llm_prefill`、`ms_llm_decode`、`pending_units`；若决策为 `OD_LISTEN` 则同步携带 `ms_unit_wall` 与 `rtf`）；发声单元在 Token2Wav 完成后追加发射 `OD_UNIT_METRICS`（附完整 `ms_tts`、`ms_t2w_mel`、`ms_t2w_vocoder`、`ms_unit_wall`、`pending_units`、`rtf`）。
 - `OD_CLOSED` 交付前已排空并释放会话对上下文的租约；Bundle 可立即创建下一轮。`OD_ABORT` 跳过尾音但仍须确认在途访问结束。`OD_QUARANTINED` 不得析构或复用资源；宿主须终止进程并等退出确认。
 
 ## 帧格式（v1）
@@ -24,11 +25,11 @@
 ## 操作与返回
 
 1. 进程发 `hello` 声明 PCM 规格。`load_bundle` 接收 `model_directory_bookmark`（临时 Base64 bookmark）与 `model_filename`（所选目录内的单个文件名），或开发验证用的绝对 `model_path`；两种方式互斥。两者都需要绝对 `reference_audio_path`，App 可指向自己的内置预设音色。其余 GGUF 从模型目录的标准布局解析。可选 `n_ctx`、`n_gpu_layers`、`n_threads`、`token2wav_device`。发 `bundle_loading(stage:"mapping")` 后加载；成功发 `bundle_ready` 与真值 `footprint_bytes`。未成功则 `rejected`，不保留半加载 bundle。
-2. `create_session` 接收非空 `session_id`，可选 `system_prompt`、`startup_listen`、配对的 `kv_high_water` / `kv_low_water`、布尔 `overlap_encode`。建立 KV 后发 `session_ready`（含 generation 与 `kv`），随后 `input_credit(next_unit_seq,epoch,prefetch)`。未收到许可不要发送 PCM。若提前发出的许可尚未使用、上一单元已排空，`input_idle` 用同一序号报告空闲，不是第二张许可。
-3. `interrupt`、`suspend`、`resume`、`force_listen_on`、`force_listen_off`、`update_runtime_params(listen_prob_scale)`、`finish`、`abort` 都需当前 `generation`。`interrupted` 表示新代次；`suspended` 只在已排空后发出，包含保留的 KV；`resumed` 之后才给新许可。`force_listen(enabled,epoch)` 确认持续 Listen 的开关；从关切到开时，先发 `interrupted`。更新开口倾向只影响之后的 LLM 任务。`decision` 与 `stage` 都带 `unit_seq`、`epoch`，旧文本不会以新代次发送。
+2. `create_session` 接收非空 `session_id`，可选 `system_prompt`、`startup_listen`、配对的 `kv_high_water` / `kv_low_water`、布尔 `overlap_encode`，以及会话调参项 `listen_prob_scale`（`[0, 8]`，默认 `1.0`）、`max_new_speak_tokens_per_chunk`（`1..32`，默认 `26`）、`llm_temperature`（`[0, 2]`，默认 `0.8`）和 `tts_temperature`（`[0, 2]`，默认 `0.8`）。建立 KV 后发 `session_ready`（含 generation 与 `kv`），随后 `input_credit(next_unit_seq,epoch,prefetch)`。未收到许可不要发送 PCM。若提前发出的许可尚未使用、上一单元已排空，`input_idle` 用同一序号报告空闲，不是第二张许可。
+3. `interrupt`、`suspend`、`resume`、`force_listen_on`、`force_listen_off`、`update_runtime_params(listen_prob_scale)`、`finish`、`abort` 都需当前 `generation`。`interrupted` 表示新代次；`suspended` 只在已排空后发出，包含保留的 KV；`resumed` 之后才给新许可。`force_listen(enabled,epoch)` 确认持续 Listen 的开关；从关切到开时，先发 `interrupted`。更新开口倾向只影响之后的 LLM 任务。`decision` 与 `stage` 都带 `unit_seq`、`epoch`，旧文本不会以新代次发送；`decision` 与发声结束后的 `unit_metrics` 按真值/省略原则附带 `metrics`（仅输出实测字段：`ms_apm`、`ms_vpm`、`ms_llm_prefill`、`ms_llm_decode`、`ms_tts`、`ms_t2w_mel`、`ms_t2w_vocoder`、`ms_unit_wall`、`pending_units`、`rtf`）。
 4. `closed` 返回真实 `admitted`、`committed`、`aborted`，此后可以不重载权重直接创建下一轮。仅在无会话时允许 `unload_bundle` 或 `shutdown`，后者发 `bye` 后退出。`faulted(life:"quarantined")` 后 Helper 失败退出；上层仍须等待 reaped，不凭事件或管道 EOF 重开。
 
-Swift Package 的 `ResidentHelperHost` 在主线程管理常驻进程与输入许可，后台线程读写帧。独立看门狗在载入、活动、暂停排空和结束时期生效；真实空闲许可、`input_idle` 或 `suspended` 挂起活动计时。写端阻塞或推理悬停时，宿主先发 `SIGKILL`，且在终止与事件管道处理完成前拒绝重开。协议不负责麦克风许可、扬声器静音或通话录制。
+Swift Package 的 `ResidentHelperHost` 在主线程管理常驻进程与输入许可，后台线程读写帧。除了向后兼容的底层字典 `send(_:fields:)` 与 `Event.control([String: Any])`，[ResidentHelperProtocol.swift](../macos/SessionHost/Sources/OmniSessionHost/ResidentHelperProtocol.swift) 还提供强类型接口（`BundleLoadOptions`、`SessionOptions`、`RuntimeParams`、`UnitMetrics`、`ControlEvent`、`Event.decodedControl` 与 `createSession`/`suspend`/`resume`/`setForceListen` 等方法）。独立看门狗在载入、活动、暂停排空和结束时期生效；真实空闲许可、`input_idle` 或 `suspended` 挂起活动计时。写端阻塞或推理悬停时，宿主先发 `SIGKILL`，且在终止与事件管道处理完成前拒绝重开。协议不负责麦克风许可、扬声器静音或通话录制。
 
 ## 沙盒模型目录授权
 

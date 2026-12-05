@@ -4,6 +4,21 @@
 namespace omni::staged {
 
 thread_local std::atomic_bool* cpu_vocoder_active = nullptr;
+thread_local Token2WavTimings* t2w_timings = nullptr;
+
+namespace {
+void apply_llm_temperature(omni_context* ctx, float temp) {
+    if (ctx->params->sampling.temp == temp) {
+        common_sampler_reset(ctx->ctx_sampler);
+        return;
+    }
+    ctx->params->sampling.temp = temp;
+    common_sampler* replacement = common_sampler_init(ctx->model, ctx->params->sampling);
+    if (!replacement) throw std::runtime_error("failed to reinitialize LLM sampler");
+    common_sampler_free(ctx->ctx_sampler);
+    ctx->ctx_sampler = replacement;
+}
+} // namespace
 
 omni_context* load_native_bundle(const BundleConfig& config) {
     static std::once_flag init;
@@ -43,11 +58,12 @@ void clear_native_session(omni_context* ctx) {
     audition_whisper_clear_kv_cache(ctx->ctx_audio);
     llama_memory_clear(llama_get_memory(ctx->ctx_llama), /*data=*/false);
     llama_memory_clear(llama_get_memory(ctx->ctx_tts_llama), /*data=*/false);
-    common_sampler_reset(ctx->ctx_sampler);
-    ctx->n_past = 0;
-    ctx->n_keep = 0;
     ctx->force_listen_used = 0;
+    ctx->force_listen_count = 3;
     ctx->listen_prob_scale = 1.0f;
+    ctx->max_new_speak_tokens_per_chunk = 26;
+    ctx->tts_temperature = 0.8f;
+    apply_llm_temperature(ctx, 0.8f);
     ctx->ended_with_listen = false;
     ctx->slide_last_was_listen = true;
     ctx->current_turn_ended = true;
@@ -60,6 +76,14 @@ void clear_native_session(omni_context* ctx) {
     ctx->tts_condition_embeddings.clear();
     ctx->tts_condition_length = 0;
     ctx->tts_condition_saved = false;
+}
+
+void configure_native_session(omni_context* ctx, const SessionConfig& config) {
+    ctx->force_listen_count = config.startup_listen;
+    ctx->listen_prob_scale = config.listen_prob_scale;
+    ctx->max_new_speak_tokens_per_chunk = config.max_new_speak_tokens_per_chunk;
+    ctx->tts_temperature = config.tts_temperature;
+    apply_llm_temperature(ctx, config.llm_temperature);
 }
 
 bool load_token_emb_cache(omni_context* ctx, TokenEmbCache& out) {

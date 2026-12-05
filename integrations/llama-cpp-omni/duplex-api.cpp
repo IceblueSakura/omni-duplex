@@ -3,9 +3,11 @@
 #include "model-files.hpp"
 #include "staged-backend.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <deque>
 #include <limits>
+#include <unordered_map>
 
 namespace {
 using namespace omni;
@@ -54,7 +56,7 @@ od_stage wire_stage(Stage stage) {
 }
 
 const std::vector<FileUnit> memory_input;
-constexpr std::size_t event_capacity = 8;
+constexpr std::size_t event_capacity = 16;
 static_assert(OD_PCM_INPUT_FRAMES == OD_PCM_INPUT_HZ && OD_PCM_INPUT_HZ == capture_rate && OD_PCM_OUTPUT_HZ == sample_rate);
 } // namespace
 
@@ -78,6 +80,13 @@ struct od_session {
     bool aborted = false;
     bool quarantined = false;
     std::string failure;
+
+    struct UnitTrace {
+        std::chrono::steady_clock::time_point started_at;
+        Epoch epoch = 0;
+        od_unit_metrics metrics{};
+    };
+    std::unordered_map<Id, UnitTrace> traces;
 
     od_session(ModelBundle& bundle, std::string identity, const SessionConfig& config, bool overlap)
         : id(std::move(identity)), overlap_encode(overlap),
@@ -115,7 +124,10 @@ struct od_session {
                 backend->notify_cancel(cancel->new_epoch);
                 revoke_credit();
                 std::erase_if(pending, [](const OwnedEvent& e) {
-                    return e.value.kind == OD_DECISION || e.value.kind == OD_AUDIO_PCM;
+                    return e.value.kind == OD_DECISION || e.value.kind == OD_AUDIO_PCM || e.value.kind == OD_UNIT_METRICS;
+                });
+                std::erase_if(traces, [&](const auto& entry) {
+                    return entry.second.epoch != 0 && entry.second.epoch < cancel->new_epoch;
                 });
             } else if (const auto* accept = std::get_if<effects::AudioAccepted>(&effect)) {
                 const auto& pcm = std::get<Pcm>(backend->payload());
@@ -131,19 +143,89 @@ struct od_session {
 
     void complete(const BackendCompletion& completion) {
         apply(completion_event(completion));
-        if (completion.token.job.stage != Stage::LLM) return;
+        const auto id = completion.token.job.id;
+        const auto stage = completion.token.job.stage;
         const auto state = runtime.snapshot().state;
-        if (state.life != Life::Active) return;
-        const auto kv = backend->maintain_kv();
-        if (completion.token.job.epoch != state.epoch) return;
-        auto& decision = emit(OD_DECISION, state.epoch, completion.token.job.id);
-        switch (completion.decision) {
-            case Decision::Listen: decision.value.decision = OD_LISTEN; break;
-            case Decision::Speak: decision.value.decision = OD_SPEAK; break;
-            case Decision::ListenWithTail: decision.value.decision = OD_LISTEN_WITH_TAIL; break;
+        if (stage == Stage::Encode) {
+            if (!backend->encoded()) return;
+            const auto& enc = *backend->encoded();
+            auto& trace = traces[id];
+            trace.metrics.present |= OD_METRIC_APM;
+            trace.metrics.ms_apm = enc.ms_apm;
+            if (enc.ms_vpm) {
+                trace.metrics.present |= OD_METRIC_VPM;
+                trace.metrics.ms_vpm = *enc.ms_vpm;
+            }
+            return;
         }
-        decision.text = std::get<Decoded>(backend->payload()).text;
-        kv_payload(decision.value, kv);
+        if (stage == Stage::LLM) {
+            if (state.life != Life::Active) return;
+            const auto kv = backend->maintain_kv();
+            if (completion.token.job.epoch != state.epoch) return;
+            const auto& dec = std::get<Decoded>(backend->payload());
+            auto& trace = traces[id];
+            trace.epoch = state.epoch;
+            trace.metrics.present |= OD_METRIC_LLM_PREFILL | OD_METRIC_LLM_DECODE | OD_METRIC_PENDING;
+            trace.metrics.ms_llm_prefill = dec.ms_llm_prefill;
+            trace.metrics.ms_llm_decode = dec.ms_llm_decode;
+            trace.metrics.pending_units = state.admitted >= state.committed
+                ? static_cast<int32_t>(state.admitted - state.committed) : 0;
+            if (completion.decision == Decision::Listen && trace.started_at.time_since_epoch().count() > 0) {
+                const double wall = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - trace.started_at).count();
+                trace.metrics.present |= OD_METRIC_UNIT_WALL | OD_METRIC_RTF;
+                trace.metrics.ms_unit_wall = wall;
+                trace.metrics.rtf = wall / 1000.0;
+            }
+            auto& decision = emit(OD_DECISION, state.epoch, id);
+            switch (completion.decision) {
+                case Decision::Listen: decision.value.decision = OD_LISTEN; break;
+                case Decision::Speak: decision.value.decision = OD_SPEAK; break;
+                case Decision::ListenWithTail: decision.value.decision = OD_LISTEN_WITH_TAIL; break;
+            }
+            decision.text = dec.text;
+            kv_payload(decision.value, kv);
+            decision.value.has_metrics = 1;
+            decision.value.metrics = trace.metrics;
+            if (completion.decision == Decision::Listen) traces.erase(id);
+            return;
+        }
+        if (stage == Stage::TTS) {
+            if (state.life != Life::Active || completion.token.job.epoch != state.epoch) return;
+            const auto& tok = std::get<Tokens>(backend->payload());
+            auto& trace = traces[id];
+            trace.epoch = state.epoch;
+            trace.metrics.present |= OD_METRIC_TTS;
+            trace.metrics.ms_tts = tok.ms_tts;
+            return;
+        }
+        if (stage == Stage::T2W) {
+            if (state.life != Life::Active || completion.token.job.epoch != state.epoch) return;
+            const auto& pcm = std::get<Pcm>(backend->payload());
+            auto& trace = traces[id];
+            if (pcm.ms_t2w_mel) {
+                trace.metrics.present |= OD_METRIC_T2W_MEL;
+                trace.metrics.ms_t2w_mel = *pcm.ms_t2w_mel;
+            }
+            if (pcm.ms_t2w_vocoder) {
+                trace.metrics.present |= OD_METRIC_T2W_VOCODER;
+                trace.metrics.ms_t2w_vocoder = *pcm.ms_t2w_vocoder;
+            }
+            trace.metrics.present |= OD_METRIC_PENDING;
+            trace.metrics.pending_units = state.admitted >= state.committed
+                ? static_cast<int32_t>(state.admitted - state.committed) : 0;
+            if (trace.started_at.time_since_epoch().count() > 0) {
+                const double wall = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - trace.started_at).count();
+                trace.metrics.present |= OD_METRIC_UNIT_WALL | OD_METRIC_RTF;
+                trace.metrics.ms_unit_wall = wall;
+                trace.metrics.rtf = wall / 1000.0;
+            }
+            auto& item = emit(OD_UNIT_METRICS, state.epoch, id);
+            item.value.has_metrics = 1;
+            item.value.metrics = trace.metrics;
+            traces.erase(id);
+        }
     }
 
     bool grant(const State& state, bool prefetch) {
@@ -223,7 +305,9 @@ struct od_session {
         } else if (state.life == Life::Active && finishing) {
             if (backend->open_turn()) {
                 apply(ev::SealSpeech{});
-                backend->prepare_tail(state.admitted + 1);
+                const auto tail_id = state.admitted + 1;
+                traces[tail_id] = {.started_at = std::chrono::steady_clock::now(), .epoch = state.epoch};
+                backend->prepare_tail(tail_id);
             } else {
                 apply(ev::FinishScenario{});
             }
@@ -319,7 +403,7 @@ od_bundle_options od_default_bundle_options(void) {
     return {sizeof(od_bundle_options), nullptr, nullptr, 4096, 99, 4, "gpu:0"};
 }
 od_session_options od_default_session_options(void) {
-    return {sizeof(od_session_options), nullptr, nullptr, 3, 0, 0, 1};
+    return {sizeof(od_session_options), nullptr, nullptr, 3, 0, 0, 1, 1.0f, 26, 0.8f, 0.8f};
 }
 const char* od_last_error(void) { return last_error; }
 
@@ -363,6 +447,10 @@ od_status od_session_create(od_bundle* bundle, const od_session_options* options
         if (options->system_prompt) config.system_prompt = options->system_prompt;
         config.startup_listen = options->startup_listen;
         config.sliding_window = SlidingWindow{options->kv_high_water, options->kv_low_water};
+        config.listen_prob_scale = options->listen_prob_scale;
+        config.max_new_speak_tokens_per_chunk = options->max_new_speak_tokens_per_chunk;
+        config.llm_temperature = options->llm_temperature;
+        config.tts_temperature = options->tts_temperature;
         try { *out = new od_session(bundle->weights, options->session_id, config, options->overlap_encode != 0); }
         catch (const std::invalid_argument&) { throw; }
         catch (const std::logic_error& e) { return fail(OD_BLOCKED, e.what()); }
@@ -394,6 +482,7 @@ od_status od_session_push(od_session* session, uint64_t seq, uint64_t epoch,
         if (session->credit != std::pair{seq, epoch}) return fail(OD_BLOCKED, "missing or stale input credit");
         std::vector<int16_t> owned_pcm(pcm, pcm + frames);
         return session->execute([&] {
+            session->traces[seq] = {.started_at = std::chrono::steady_clock::now(), .epoch = 0};
             session->backend->capture(std::move(owned_pcm), {.force_listen = (flags & OD_FORCE_LISTEN) != 0});
             session->credit.reset();
             session->apply(ev::AdmitInput{});

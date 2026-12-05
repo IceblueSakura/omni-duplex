@@ -125,6 +125,7 @@ public:
         line.token.reset();
     }
 
+    const std::optional<Encoded>& encoded() const { return encoded_; }
     const Payload& payload() const { return payload_; }
     void clear() { payload_.emplace<std::monostate>(); }
 

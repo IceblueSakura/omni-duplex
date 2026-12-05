@@ -8,6 +8,7 @@
 #include "token2wav/token2wav.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <stdexcept>
@@ -15,6 +16,11 @@
 
 namespace omni::staged {
 namespace {
+
+using Clock = std::chrono::steady_clock;
+double elapsed_ms(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
 
 constexpr std::size_t chunk = 25, lookahead = 3, window_size = chunk + lookahead;
 constexpr std::int32_t silence_token = 4218;
@@ -25,11 +31,11 @@ struct FreeContext {
     void operator()(omni_context* context) const { free_native_bundle(context); }
 };
 
-Encoded take_embedding(omni_context* ctx, omni_embed* embedding) {
+Encoded take_embedding(omni_context* ctx, omni_embed* embedding, double ms_apm) {
     const std::unique_ptr<omni_embed, decltype(&omni_embed_free)> result(embedding, omni_embed_free);
     if (!result || result->n_pos <= 0) throw std::runtime_error("APM returned no audio embedding");
     const auto size = static_cast<std::size_t>(result->n_pos) * audition_n_mmproj_embd(ctx->ctx_audio);
-    return {{result->embed, result->embed + size}, result->n_pos, {}};
+    return {{result->embed, result->embed + size}, result->n_pos, {}, ms_apm, std::nullopt};
 }
 
 } // namespace
@@ -135,9 +141,23 @@ DuplexSession::DuplexSession(ModelBundle& bundle, const SessionConfig& config) {
     if (config.startup_listen < 0 || config.system_prompt.find('\0') != std::string::npos) {
         throw std::invalid_argument("invalid startup_listen or system_prompt");
     }
+    if (!std::isfinite(config.listen_prob_scale) ||
+        config.listen_prob_scale < 0.0f || config.listen_prob_scale > max_listen_prob_scale) {
+        throw std::invalid_argument("invalid listen_prob_scale");
+    }
+    if (config.max_new_speak_tokens_per_chunk < 1 ||
+        config.max_new_speak_tokens_per_chunk > max_speak_tokens_per_chunk) {
+        throw std::invalid_argument("invalid max_new_speak_tokens_per_chunk");
+    }
+    if (!std::isfinite(config.llm_temperature) || config.llm_temperature < 0.0f ||
+        config.llm_temperature > max_sampling_temperature ||
+        !std::isfinite(config.tts_temperature) || config.tts_temperature < 0.0f ||
+        config.tts_temperature > max_sampling_temperature) {
+        throw std::invalid_argument("invalid sampling temperature");
+    }
     impl_ = std::make_unique<Impl>(bundle.impl_, config.streaming);
     auto* ctx = impl_->context();
-    ctx->force_listen_count = config.startup_listen;
+    configure_native_session(ctx, config);
     if (config.sliding_window) {
         if (!llama_memory_can_shift(llama_get_memory(ctx->ctx_llama))) {
             throw std::invalid_argument("the LLM memory does not support KV position shifts");
@@ -236,14 +256,18 @@ Encoded DuplexSession::encode(const FileUnit& input) {
     // The locked APM graph compute synchronizes its scheduler before the
     // embedding is read back. Copy out of upstream-owned storage.
     const auto threads = impl_->bundle->threads;
-    auto encoded = take_embedding(ctx, omni_audio_embed_make_with_filename(ctx->ctx_audio, threads, input.wav));
+    const auto apm_start = Clock::now();
+    auto* audio_embed = omni_audio_embed_make_with_filename(ctx->ctx_audio, threads, input.wav);
+    auto encoded = take_embedding(ctx, audio_embed, elapsed_ms(apm_start));
     if (!input.image.empty()) {
         if (!ctx->ctx_vision) throw std::invalid_argument("image input requires a loaded VPM");
+        const auto vpm_start = Clock::now();
         std::vector<std::vector<float>> chunks;
         if (!omni_image_embed_make_chunks_with_filename(ctx->ctx_vision, threads, input.image, chunks) ||
             chunks.size() != 1 || chunks.front().empty())
             throw std::runtime_error("VPM failed to encode image overview: " + input.image);
         encoded.overview = std::move(chunks.front());
+        encoded.ms_vpm = elapsed_ms(vpm_start);
     }
     return encoded;
 }
@@ -262,7 +286,9 @@ Encoded DuplexSession::encode(const std::vector<std::int16_t>& input) {
     le(16, 4); le(1, 2); le(1, 2); le(capture_rate, 4); le(2 * capture_rate, 4); le(2, 2); le(16, 2);
     tag("data"); le(size, 4);
     for (const auto sample : input) le(static_cast<std::uint16_t>(sample), 2);
-    return take_embedding(ctx, omni_audio_embed_make_with_bytes(ctx->ctx_audio, impl_->bundle->threads, &wav));
+    const auto apm_start = Clock::now();
+    return take_embedding(ctx, omni_audio_embed_make_with_bytes(ctx->ctx_audio, impl_->bundle->threads, &wav),
+                          elapsed_ms(apm_start));
 }
 
 void DuplexSession::set_listen_prob_scale(float scale) {
@@ -298,6 +324,7 @@ Decoded DuplexSession::decode(Encoded& input, bool last_input, UnitFlags flags) 
                            return b.token_embs.token_embs.find(tok) != b.token_embs.token_embs.end();
                        });
     bool prefix_ok = false;
+    const auto prefill_start = Clock::now();
     if (can_fuse) {
         const auto& prefix_emb = input.overview.empty() ? b.token_embs.unit_emb : b.token_embs.unit_image_emb;
         const auto& image_end = b.token_embs.image_end_emb;
@@ -341,10 +368,13 @@ Decoded DuplexSession::decode(Encoded& input, bool last_input, UnitFlags flags) 
         }
     }
     Decoded decoded;
+    decoded.ms_llm_prefill = elapsed_ms(prefill_start);
     bool eos = false;
+    const auto decode_start = Clock::now();
     const bool ok = prefix_ok
         && llm_decode(ctx, decoded, eos, flags.force_listen, impl_->deferred_tail);
     llama_synchronize(ctx->ctx_llama);
+    decoded.ms_llm_decode = elapsed_ms(decode_start);
     if (!ok) throw std::runtime_error("duplex LLM prefill or decode failed");
 
     decoded.listen = ctx->ended_with_listen.load();
@@ -397,6 +427,7 @@ std::optional<KvTelemetry> DuplexSession::kv_status() const {
 
 Tokens DuplexSession::synthesize(Decoded& input) {
     auto* ctx = impl_->context();
+    const auto tts_start = Clock::now();
     Tokens tokens{{}, input.finish_turn};
     const auto parts = input.conditions.empty() && input.finish_turn ? 1 : input.conditions.size();
     for (std::size_t n = 0; n < parts; ++n) {
@@ -422,14 +453,22 @@ Tokens DuplexSession::synthesize(Decoded& input) {
     }
     llama_synchronize(ctx->ctx_tts_llama);
     if (tokens.final) impl_->tts_part = 0;
+    tokens.ms_tts = elapsed_ms(tts_start);
     return tokens;
 }
 
 Pcm DuplexSession::waveform(const Tokens& input, std::atomic_bool* vocoder_started) {
+    Token2WavTimings timings;
     struct Signal {
-        explicit Signal(std::atomic_bool* active) { cpu_vocoder_active = active; }
-        ~Signal() { cpu_vocoder_active = nullptr; }
-    } signal(vocoder_started);
+        Signal(std::atomic_bool* active, Token2WavTimings* t) {
+            cpu_vocoder_active = active;
+            t2w_timings = t;
+        }
+        ~Signal() {
+            cpu_vocoder_active = nullptr;
+            t2w_timings = nullptr;
+        }
+    } signal(vocoder_started, &timings);
     auto& session = *impl_->context()->token2wav_session;
     if (impl_->t2w_needs_prompt) {
         // reset() alone leaves upstream's stream unstarted. Re-prime only on
@@ -465,6 +504,8 @@ Pcm DuplexSession::waveform(const Tokens& input, std::atomic_bool* vocoder_start
     if (!std::all_of(pcm.samples.begin(), pcm.samples.end(), [](float sample) { return std::isfinite(sample); })) {
         throw std::runtime_error("Token2Wav returned non-finite PCM");
     }
+    if (timings.has_mel) pcm.ms_t2w_mel = timings.mel_ms;
+    if (timings.has_vocoder) pcm.ms_t2w_vocoder = timings.vocoder_ms;
     return pcm;
 }
 

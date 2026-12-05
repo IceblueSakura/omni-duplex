@@ -72,7 +72,7 @@ import Foundation
 
     /// In-memory handoff created while the App has access to a user-selected directory.
     public struct ModelDirectoryBookmark {
-        fileprivate let data: Data
+        let data: Data
 
         public init(selectedDirectory: URL) throws {
             guard selectedDirectory.isFileURL else { throw Failure.invalidState }
@@ -260,7 +260,7 @@ import Foundation
             else { c.phase = .idle; c.generation = nil; c.credit = nil; c.deadline?.cancel() }
         case "rejected":
             if [.loading, .unloading, .creating].contains(c.phase) { c.phase = .idle; c.deadline?.cancel() }
-        case "runtime_params", "force_listen": break
+        case "runtime_params", "force_listen", "unit_metrics": break
         case "bye" where c.phase == .stopping: c.bye = true
         default: force(c, "unexpected_helper_event"); return
         }

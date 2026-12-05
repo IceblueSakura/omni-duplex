@@ -328,6 +328,17 @@ ggml_status omni_voc_compute_graph(const omni::vocoder::voc_hg2_model* model,
     return st;
 }
 
+void omni_t2w_record_timings(double mel_ms, double voc_ms, bool ran_vocoder) {
+    auto* timings = omni::staged::t2w_timings;
+    if (!timings) return;
+    timings->mel_ms += mel_ms;
+    timings->has_mel = true;
+    if (ran_vocoder) {
+        timings->vocoder_ms += voc_ms;
+        timings->has_vocoder = true;
+    }
+}
+
 struct OmniCachedPromptCache {
     std::string path;
     omni::flow::flowStreamCacheHost cache_host;

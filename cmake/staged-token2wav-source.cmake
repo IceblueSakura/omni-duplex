@@ -197,6 +197,18 @@ omni_replace_region(t2w
     return true;]=])
 
 set(staged_t2w "${CMAKE_CURRENT_BINARY_DIR}/token2wav_private_overlay.cpp")
+omni_replace_required(t2w [=[        omni::flow::profile::record_ms("token2mel", t2m_ms, is_first);
+        omni::flow::profile::record_ms("vocoder", 0.0, is_first);
+        omni::flow::profile::record_ms("total", total_ms, is_first);]=] [=[        omni::flow::profile::record_ms("token2mel", t2m_ms, is_first);
+        omni::flow::profile::record_ms("vocoder", 0.0, is_first);
+        omni::flow::profile::record_ms("total", total_ms, is_first);
+        omni_t2w_record_timings(t2m_ms, 0.0, false);]=])
+omni_replace_required(t2w [=[    omni::flow::profile::record_ms("token2mel", t2m_ms, is_first);
+    omni::flow::profile::record_ms("vocoder", voc_ms, is_first);
+    omni::flow::profile::record_ms("total", total_ms, is_first);]=] [=[    omni::flow::profile::record_ms("token2mel", t2m_ms, is_first);
+    omni::flow::profile::record_ms("vocoder", voc_ms, is_first);
+    omni::flow::profile::record_ms("total", total_ms, is_first);
+    omni_t2w_record_timings(t2m_ms, voc_ms, true);]=])
 file(GENERATE OUTPUT "${staged_t2w}" CONTENT "${t2w}")
 list(REMOVE_ITEM upstream_sources "${t2w_relative}")
 list(APPEND staged_omni_extra_sources "${staged_t2w}")

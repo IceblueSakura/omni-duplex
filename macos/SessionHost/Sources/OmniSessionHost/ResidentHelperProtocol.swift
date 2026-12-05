@@ -1,0 +1,403 @@
+import CoreFoundation
+import Foundation
+
+extension ResidentHelperHost {
+    public struct BundleLoadOptions: Sendable, Equatable {
+        public var nCtx: Int32?
+        public var nGpuLayers: Int32?
+        public var nThreads: Int32?
+        public var token2wavDevice: String?
+
+        public init(
+            nCtx: Int32? = nil,
+            nGpuLayers: Int32? = nil,
+            nThreads: Int32? = nil,
+            token2wavDevice: String? = nil
+        ) {
+            self.nCtx = nCtx
+            self.nGpuLayers = nGpuLayers
+            self.nThreads = nThreads
+            self.token2wavDevice = token2wavDevice
+        }
+    }
+
+    public struct SessionOptions: Sendable, Equatable {
+        public var sessionId: String
+        public var systemPrompt: String?
+        public var startupListen: Int32?
+        public var kvHighWater: Int32?
+        public var kvLowWater: Int32?
+        public var overlapEncode: Bool?
+        public var listenProbScale: Double?
+        public var maxNewSpeakTokensPerChunk: Int32?
+        public var llmTemperature: Double?
+        public var ttsTemperature: Double?
+
+        public init(
+            sessionId: String,
+            systemPrompt: String? = nil,
+            startupListen: Int32? = nil,
+            kvHighWater: Int32? = nil,
+            kvLowWater: Int32? = nil,
+            overlapEncode: Bool? = nil,
+            listenProbScale: Double? = nil,
+            maxNewSpeakTokensPerChunk: Int32? = nil,
+            llmTemperature: Double? = nil,
+            ttsTemperature: Double? = nil
+        ) {
+            self.sessionId = sessionId
+            self.systemPrompt = systemPrompt
+            self.startupListen = startupListen
+            self.kvHighWater = kvHighWater
+            self.kvLowWater = kvLowWater
+            self.overlapEncode = overlapEncode
+            self.listenProbScale = listenProbScale
+            self.maxNewSpeakTokensPerChunk = maxNewSpeakTokensPerChunk
+            self.llmTemperature = llmTemperature
+            self.ttsTemperature = ttsTemperature
+        }
+    }
+
+    public struct RuntimeParams: Sendable, Equatable {
+        public var listenProbScale: Double
+
+        public init(listenProbScale: Double) {
+            self.listenProbScale = listenProbScale
+        }
+    }
+
+    public struct KvTelemetry: Sendable, Equatable {
+        public let used: Int
+        public let capacity: Int
+        public let systemPreserved: Int
+        public let droppedTurns: Int
+        public let droppedUnits: Int
+
+        public init(used: Int, capacity: Int, systemPreserved: Int, droppedTurns: Int, droppedUnits: Int) {
+            self.used = used
+            self.capacity = capacity
+            self.systemPreserved = systemPreserved
+            self.droppedTurns = droppedTurns
+            self.droppedUnits = droppedUnits
+        }
+    }
+
+    public struct UnitMetrics: Sendable, Equatable {
+        public let msApm: Double?
+        public let msVpm: Double?
+        public let msLlmPrefill: Double?
+        public let msLlmDecode: Double?
+        public let msTts: Double?
+        public let msT2wMel: Double?
+        public let msT2wVocoder: Double?
+        public let msUnitWall: Double?
+        public let pendingUnits: Int?
+        public let rtf: Double?
+
+        public init(
+            msApm: Double? = nil,
+            msVpm: Double? = nil,
+            msLlmPrefill: Double? = nil,
+            msLlmDecode: Double? = nil,
+            msTts: Double? = nil,
+            msT2wMel: Double? = nil,
+            msT2wVocoder: Double? = nil,
+            msUnitWall: Double? = nil,
+            pendingUnits: Int? = nil,
+            rtf: Double? = nil
+        ) {
+            self.msApm = msApm
+            self.msVpm = msVpm
+            self.msLlmPrefill = msLlmPrefill
+            self.msLlmDecode = msLlmDecode
+            self.msTts = msTts
+            self.msT2wMel = msT2wMel
+            self.msT2wVocoder = msT2wVocoder
+            self.msUnitWall = msUnitWall
+            self.pendingUnits = pendingUnits
+            self.rtf = rtf
+        }
+    }
+
+    public enum PipelineStage: String, Sendable, Equatable {
+        case encode
+        case llm
+        case tts
+        case t2w
+    }
+
+    public enum DecisionKind: String, Sendable, Equatable {
+        case listen
+        case speak
+        case listenWithTail = "listen_with_tail"
+    }
+
+    public enum ControlEvent: Sendable, Equatable {
+        case hello(captureRate: Int, playbackRate: Int)
+        case bundleLoading(stage: String)
+        case bundleReady(footprintBytes: UInt64?)
+        case bundleUnloaded
+        case sessionReady(generation: UInt64, sessionId: String, epoch: UInt64, kv: KvTelemetry?)
+        case inputCredit(generation: UInt64, sessionId: String, epoch: UInt64, nextUnitSeq: UInt64, prefetch: Bool)
+        case inputIdle(generation: UInt64, sessionId: String, epoch: UInt64, nextUnitSeq: UInt64)
+        case stage(generation: UInt64, sessionId: String, epoch: UInt64, unitSeq: UInt64, stage: PipelineStage)
+        case decision(
+            generation: UInt64,
+            sessionId: String,
+            epoch: UInt64,
+            unitSeq: UInt64,
+            decision: DecisionKind,
+            text: String,
+            kv: KvTelemetry?,
+            metrics: UnitMetrics?
+        )
+        case unitMetrics(generation: UInt64, sessionId: String, epoch: UInt64, unitSeq: UInt64, metrics: UnitMetrics)
+        case interrupted(generation: UInt64, sessionId: String, epoch: UInt64)
+        case forceListenChanged(generation: UInt64, sessionId: String, epoch: UInt64, enabled: Bool)
+        case runtimeParamsUpdated(generation: UInt64, listenProbScale: Double)
+        case suspended(generation: UInt64, sessionId: String, epoch: UInt64, kv: KvTelemetry?)
+        case resumed(generation: UInt64, sessionId: String, epoch: UInt64, kv: KvTelemetry?)
+        case closed(generation: UInt64, sessionId: String, epoch: UInt64, admitted: UInt64, committed: UInt64, aborted: Bool)
+        case faulted(generation: UInt64?, sessionId: String?, epoch: UInt64?, life: String, reason: String)
+        case rejected(generation: UInt64?, op: String, reason: String)
+        case bye
+
+        public static func parse(_ dict: [String: Any]) -> ControlEvent? {
+            guard jsonInt(dict["v"]) == 1, let kind = dict["event"] as? String else { return nil }
+            switch kind {
+            case "hello":
+                guard let cap = jsonInt(dict["capture_rate"]), let play = jsonInt(dict["playback_rate"]) else { return nil }
+                return .hello(captureRate: cap, playbackRate: play)
+            case "bundle_loading":
+                guard let stage = dict["stage"] as? String else { return nil }
+                return .bundleLoading(stage: stage)
+            case "bundle_ready":
+                return .bundleReady(footprintBytes: jsonUInt64(dict["footprint_bytes"]))
+            case "bundle_unloaded":
+                return .bundleUnloaded
+            case "session_ready":
+                guard let gen = jsonUInt64(dict["generation"]),
+                      let sid = dict["session_id"] as? String,
+                      let epoch = jsonUInt64(dict["epoch"]) else { return nil }
+                return .sessionReady(generation: gen, sessionId: sid, epoch: epoch, kv: parseKv(dict["kv"]))
+            case "input_credit":
+                guard let gen = jsonUInt64(dict["generation"]),
+                      let sid = dict["session_id"] as? String,
+                      let epoch = jsonUInt64(dict["epoch"]),
+                      let seq = jsonUInt64(dict["next_unit_seq"]),
+                      let prefetch = jsonBool(dict["prefetch"]) else { return nil }
+                return .inputCredit(generation: gen, sessionId: sid, epoch: epoch, nextUnitSeq: seq, prefetch: prefetch)
+            case "input_idle":
+                guard let gen = jsonUInt64(dict["generation"]),
+                      let sid = dict["session_id"] as? String,
+                      let epoch = jsonUInt64(dict["epoch"]),
+                      let seq = jsonUInt64(dict["next_unit_seq"]) else { return nil }
+                return .inputIdle(generation: gen, sessionId: sid, epoch: epoch, nextUnitSeq: seq)
+            case "stage":
+                guard let gen = jsonUInt64(dict["generation"]),
+                      let sid = dict["session_id"] as? String,
+                      let epoch = jsonUInt64(dict["epoch"]),
+                      let seq = jsonUInt64(dict["unit_seq"]),
+                      let rawStage = dict["stage"] as? String,
+                      let stage = PipelineStage(rawValue: rawStage) else { return nil }
+                return .stage(generation: gen, sessionId: sid, epoch: epoch, unitSeq: seq, stage: stage)
+            case "decision":
+                guard let gen = jsonUInt64(dict["generation"]),
+                      let sid = dict["session_id"] as? String,
+                      let epoch = jsonUInt64(dict["epoch"]),
+                      let seq = jsonUInt64(dict["unit_seq"]),
+                      let rawDecision = dict["decision"] as? String,
+                      let decision = DecisionKind(rawValue: rawDecision),
+                      let text = dict["text"] as? String else { return nil }
+                return .decision(
+                    generation: gen, sessionId: sid, epoch: epoch, unitSeq: seq,
+                    decision: decision, text: text,
+                    kv: parseKv(dict["kv"]), metrics: parseMetrics(dict["metrics"])
+                )
+            case "unit_metrics":
+                guard let gen = jsonUInt64(dict["generation"]),
+                      let sid = dict["session_id"] as? String,
+                      let epoch = jsonUInt64(dict["epoch"]),
+                      let seq = jsonUInt64(dict["unit_seq"]),
+                      let metrics = parseMetrics(dict["metrics"]) else { return nil }
+                return .unitMetrics(generation: gen, sessionId: sid, epoch: epoch, unitSeq: seq, metrics: metrics)
+            case "interrupted":
+                guard let gen = jsonUInt64(dict["generation"]),
+                      let sid = dict["session_id"] as? String,
+                      let epoch = jsonUInt64(dict["epoch"]) else { return nil }
+                return .interrupted(generation: gen, sessionId: sid, epoch: epoch)
+            case "force_listen":
+                guard let gen = jsonUInt64(dict["generation"]),
+                      let sid = dict["session_id"] as? String,
+                      let epoch = jsonUInt64(dict["epoch"]),
+                      let enabled = jsonBool(dict["enabled"]) else { return nil }
+                return .forceListenChanged(generation: gen, sessionId: sid, epoch: epoch, enabled: enabled)
+            case "runtime_params":
+                guard let gen = jsonUInt64(dict["generation"]),
+                      let scale = jsonDouble(dict["listen_prob_scale"]) else { return nil }
+                return .runtimeParamsUpdated(generation: gen, listenProbScale: scale)
+            case "suspended":
+                guard let gen = jsonUInt64(dict["generation"]),
+                      let sid = dict["session_id"] as? String,
+                      let epoch = jsonUInt64(dict["epoch"]) else { return nil }
+                return .suspended(generation: gen, sessionId: sid, epoch: epoch, kv: parseKv(dict["kv"]))
+            case "resumed":
+                guard let gen = jsonUInt64(dict["generation"]),
+                      let sid = dict["session_id"] as? String,
+                      let epoch = jsonUInt64(dict["epoch"]) else { return nil }
+                return .resumed(generation: gen, sessionId: sid, epoch: epoch, kv: parseKv(dict["kv"]))
+            case "closed":
+                guard let gen = jsonUInt64(dict["generation"]),
+                      let sid = dict["session_id"] as? String,
+                      let epoch = jsonUInt64(dict["epoch"]),
+                      let admitted = jsonUInt64(dict["admitted"]),
+                      let committed = jsonUInt64(dict["committed"]),
+                      let aborted = jsonBool(dict["aborted"]) else { return nil }
+                return .closed(
+                    generation: gen, sessionId: sid, epoch: epoch,
+                    admitted: admitted, committed: committed, aborted: aborted
+                )
+            case "faulted":
+                guard let life = dict["life"] as? String,
+                      let reason = dict["reason"] as? String else { return nil }
+                return .faulted(
+                    generation: jsonUInt64(dict["generation"]),
+                    sessionId: dict["session_id"] as? String,
+                    epoch: jsonUInt64(dict["epoch"]),
+                    life: life,
+                    reason: reason
+                )
+            case "rejected":
+                guard let op = dict["op"] as? String,
+                      let reason = dict["reason"] as? String else { return nil }
+                return .rejected(generation: jsonUInt64(dict["generation"]), op: op, reason: reason)
+            case "bye":
+                return .bye
+            default:
+                return nil
+            }
+        }
+    }
+
+    public func loadBundle(
+        modelDirectory: ModelDirectoryBookmark,
+        modelFilename: String,
+        referenceAudio: URL,
+        options: BundleLoadOptions
+    ) throws {
+        guard referenceAudio.isFileURL else { throw Failure.invalidState }
+        var fields: [String: Any] = [
+            "model_directory_bookmark": modelDirectory.data.base64EncodedString(),
+            "model_filename": modelFilename,
+            "reference_audio_path": referenceAudio.path,
+        ]
+        applyBundleOptions(options, to: &fields)
+        try send("load_bundle", fields: fields)
+    }
+
+    public func loadBundle(
+        modelPath: URL,
+        referenceAudio: URL,
+        options: BundleLoadOptions = BundleLoadOptions()
+    ) throws {
+        guard modelPath.isFileURL, referenceAudio.isFileURL else { throw Failure.invalidState }
+        var fields: [String: Any] = [
+            "model_path": modelPath.path,
+            "reference_audio_path": referenceAudio.path,
+        ]
+        applyBundleOptions(options, to: &fields)
+        try send("load_bundle", fields: fields)
+    }
+
+    public func unloadBundle() throws { try send("unload_bundle") }
+
+    public func createSession(_ options: SessionOptions) throws {
+        var fields: [String: Any] = ["session_id": options.sessionId]
+        if let v = options.systemPrompt { fields["system_prompt"] = v }
+        if let v = options.startupListen { fields["startup_listen"] = Int(v) }
+        if let v = options.kvHighWater { fields["kv_high_water"] = Int(v) }
+        if let v = options.kvLowWater { fields["kv_low_water"] = Int(v) }
+        if let v = options.overlapEncode { fields["overlap_encode"] = v }
+        if let v = options.listenProbScale { fields["listen_prob_scale"] = v }
+        if let v = options.maxNewSpeakTokensPerChunk { fields["max_new_speak_tokens_per_chunk"] = Int(v) }
+        if let v = options.llmTemperature { fields["llm_temperature"] = v }
+        if let v = options.ttsTemperature { fields["tts_temperature"] = v }
+        try send("create_session", fields: fields)
+    }
+
+    public func interrupt() throws { try send("interrupt") }
+    public func suspend() throws { try send("suspend") }
+    public func resume() throws { try send("resume") }
+    public func setForceListen(_ enabled: Bool) throws { try send(enabled ? "force_listen_on" : "force_listen_off") }
+    public func updateRuntimeParams(_ params: RuntimeParams) throws {
+        try send("update_runtime_params", fields: ["listen_prob_scale": params.listenProbScale])
+    }
+    public func finish() throws { try send("finish") }
+    public func abort() throws { try send("abort") }
+    public func shutdown() throws { try send("shutdown") }
+}
+
+extension ResidentHelperHost.Event {
+    public var decodedControl: ResidentHelperHost.ControlEvent? {
+        guard case .control(let fields) = self else { return nil }
+        return ResidentHelperHost.ControlEvent.parse(fields)
+    }
+}
+
+private func applyBundleOptions(_ options: ResidentHelperHost.BundleLoadOptions, to fields: inout [String: Any]) {
+    if let v = options.nCtx { fields["n_ctx"] = Int(v) }
+    if let v = options.nGpuLayers { fields["n_gpu_layers"] = Int(v) }
+    if let v = options.nThreads { fields["n_threads"] = Int(v) }
+    if let v = options.token2wavDevice { fields["token2wav_device"] = v }
+}
+
+private func jsonBool(_ value: Any?) -> Bool? {
+    guard let num = value as? NSNumber, CFGetTypeID(num as CFTypeRef) == CFBooleanGetTypeID() else { return nil }
+    return num.boolValue
+}
+
+private func jsonInt(_ value: Any?) -> Int? {
+    guard let num = value as? NSNumber, CFGetTypeID(num as CFTypeRef) != CFBooleanGetTypeID() else { return nil }
+    let v = num.intValue
+    return Double(v) == num.doubleValue ? v : nil
+}
+
+private func jsonUInt64(_ value: Any?) -> UInt64? {
+    guard let num = value as? NSNumber, CFGetTypeID(num as CFTypeRef) != CFBooleanGetTypeID() else { return nil }
+    guard num.doubleValue >= 0 else { return nil }
+    return num.uint64Value
+}
+
+private func jsonDouble(_ value: Any?) -> Double? {
+    guard let num = value as? NSNumber, CFGetTypeID(num as CFTypeRef) != CFBooleanGetTypeID() else { return nil }
+    let d = num.doubleValue
+    return d.isFinite ? d : nil
+}
+
+private func parseKv(_ value: Any?) -> ResidentHelperHost.KvTelemetry? {
+    guard let dict = value as? [String: Any],
+          let used = jsonInt(dict["kv_used"]),
+          let capacity = jsonInt(dict["kv_capacity"]),
+          let preserved = jsonInt(dict["kv_system_preserved"]),
+          let turns = jsonInt(dict["dropped_turns"]),
+          let units = jsonInt(dict["dropped_units"]) else { return nil }
+    return ResidentHelperHost.KvTelemetry(
+        used: used, capacity: capacity, systemPreserved: preserved, droppedTurns: turns, droppedUnits: units
+    )
+}
+
+private func parseMetrics(_ value: Any?) -> ResidentHelperHost.UnitMetrics? {
+    guard let dict = value as? [String: Any] else { return nil }
+    return ResidentHelperHost.UnitMetrics(
+        msApm: jsonDouble(dict["ms_apm"]),
+        msVpm: jsonDouble(dict["ms_vpm"]),
+        msLlmPrefill: jsonDouble(dict["ms_llm_prefill"]),
+        msLlmDecode: jsonDouble(dict["ms_llm_decode"]),
+        msTts: jsonDouble(dict["ms_tts"]),
+        msT2wMel: jsonDouble(dict["ms_t2w_mel"]),
+        msT2wVocoder: jsonDouble(dict["ms_t2w_vocoder"]),
+        msUnitWall: jsonDouble(dict["ms_unit_wall"]),
+        pendingUnits: jsonInt(dict["pending_units"]),
+        rtf: jsonDouble(dict["rtf"])
+    )
+}

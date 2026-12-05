@@ -66,6 +66,35 @@ omni_replace_required(head
     "if (ctx_omni->duplex_mode && is_eos && !is_final_text_chunk) {"
     "if (ctx_omni->duplex_mode && is_eos) {")
 
+omni_replace_required(head [=[    float temperature = 0.8f;       // TTSSamplingParams.temperature = 0.8
+    float top_p = 0.85f;            // TTSSamplingParams.top_p = 0.85
+    int top_k = 25;                 // TTSSamplingParams.top_k = 25
+    float repetition_penalty = 1.05f; // TTSSamplingParams.repetition_penalty = 1.05
+    int win_size = 16;              // TTSSamplingParams.win_size = 16
+    float tau_r = 0.1f;             // TTSSamplingParams.tau_r = 0.1
+    int min_tokens_to_keep = 3;     // Python: TopPLogitsWarper/TopKLogitsWarper default
+    
+    // Get temperature from params if specified (for argmax mode)
+    bool use_argmax = (params->sampling.temp <= 0.0f);
+    
+    int selected_relative_idx;
+    if (use_argmax) {]=] [=[    float temperature = ctx_omni->tts_temperature;
+    float top_p = 0.85f;            // TTSSamplingParams.top_p = 0.85
+    int top_k = 25;                 // TTSSamplingParams.top_k = 25
+    float repetition_penalty = 1.05f; // TTSSamplingParams.repetition_penalty = 1.05
+    int win_size = 16;              // TTSSamplingParams.win_size = 16
+    float tau_r = 0.1f;             // TTSSamplingParams.tau_r = 0.1
+    int min_tokens_to_keep = 3;     // Python: TopPLogitsWarper/TopKLogitsWarper default
+    
+    if (ctx_omni->duplex_mode && force_no_eos) {
+        int eos_relative_idx = num_audio_tokens - 1;  // EOS token relative index: 6561
+        audio_logits[eos_relative_idx] = -std::numeric_limits<float>::infinity();
+    }
+    bool use_argmax = (temperature <= 0.0f);
+    
+    int selected_relative_idx;
+    if (use_argmax) {]=])
+
 omni_replace_required(generator "const std::string& output_dir = \"\"" "const std::string& output_dir = \"\", bool strict = false")
 omni_replace_required(generator "bool first_chunk_pushed = false;" "bool first_chunk_pushed = false;\n    bool sampled_eos = false, sampling_failed = false;")
 omni_replace_required(generator "if (sampled_token_abs == 0) {" "if (sampled_token_abs == 0) {\n            sampling_failed = true;")

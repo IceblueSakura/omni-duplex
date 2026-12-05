@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cerrno>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
@@ -133,6 +134,30 @@ int32_t field_int(const json& request, const char* key, int32_t fallback) {
     return static_cast<int32_t>(n);
 }
 
+float field_float(const json& request, const char* key, float fallback) {
+    const auto field = request.find(key);
+    if (field == request.end()) return fallback;
+    if (!field->is_number()) throw std::invalid_argument("expected a numeric field");
+    const auto n = field->get<double>();
+    if (!std::isfinite(n)) throw std::invalid_argument("non-finite numeric field");
+    return static_cast<float>(n);
+}
+
+json metrics_json(const od_unit_metrics& m) {
+    json out = json::object();
+    if (m.present & OD_METRIC_APM) out["ms_apm"] = m.ms_apm;
+    if (m.present & OD_METRIC_VPM) out["ms_vpm"] = m.ms_vpm;
+    if (m.present & OD_METRIC_LLM_PREFILL) out["ms_llm_prefill"] = m.ms_llm_prefill;
+    if (m.present & OD_METRIC_LLM_DECODE) out["ms_llm_decode"] = m.ms_llm_decode;
+    if (m.present & OD_METRIC_TTS) out["ms_tts"] = m.ms_tts;
+    if (m.present & OD_METRIC_T2W_MEL) out["ms_t2w_mel"] = m.ms_t2w_mel;
+    if (m.present & OD_METRIC_T2W_VOCODER) out["ms_t2w_vocoder"] = m.ms_t2w_vocoder;
+    if (m.present & OD_METRIC_UNIT_WALL) out["ms_unit_wall"] = m.ms_unit_wall;
+    if (m.present & OD_METRIC_PENDING) out["pending_units"] = m.pending_units;
+    if (m.present & OD_METRIC_RTF) out["rtf"] = m.rtf;
+    return out;
+}
+
 std::string c_string(std::string value) {
     if (value.find('\0') != std::string::npos) throw std::invalid_argument("embedded NUL in a control string");
     return value;
@@ -255,6 +280,11 @@ private:
             options.kv_high_water = field_int(request, "kv_high_water", options.kv_high_water);
             options.kv_low_water = field_int(request, "kv_low_water", options.kv_low_water);
             options.overlap_encode = request.value("overlap_encode", options.overlap_encode != 0);
+            options.listen_prob_scale = field_float(request, "listen_prob_scale", options.listen_prob_scale);
+            options.max_new_speak_tokens_per_chunk = field_int(
+                request, "max_new_speak_tokens_per_chunk", options.max_new_speak_tokens_per_chunk);
+            options.llm_temperature = field_float(request, "llm_temperature", options.llm_temperature);
+            options.tts_temperature = field_float(request, "tts_temperature", options.tts_temperature);
             const auto result = od_session_create(bundle_, &options, &session_);
             if (result != OD_OK) { checked(op, result); return; }
             ++generation_;
@@ -295,6 +325,9 @@ private:
                 {"kv_system_preserved", event.kv.system_preserved}, {"dropped_turns", event.kv.dropped_turns},
                 {"dropped_units", event.kv.dropped_units}};
         }
+        if (event.has_metrics) {
+            fields["metrics"] = metrics_json(event.metrics);
+        }
         switch (event.kind) {
             case OD_SESSION_READY: name = "session_ready"; break;
             case OD_INPUT_CREDIT:
@@ -306,6 +339,8 @@ private:
             case OD_DECISION:
                 name = "decision"; fields["unit_seq"] = event.unit_seq; fields["decision"] = decisions_.at(event.decision);
                 fields["text"] = std::string_view(event.text, event.text_size); break;
+            case OD_UNIT_METRICS:
+                name = "unit_metrics"; fields["unit_seq"] = event.unit_seq; break;
             case OD_INTERRUPTED: name = "interrupted"; break;
             case OD_FORCE_LISTEN_CHANGED:
                 name = "force_listen"; fields["enabled"] = event.force_listen != 0; break;

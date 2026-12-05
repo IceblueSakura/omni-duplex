@@ -69,6 +69,7 @@ final class ResidentHelperHostTests: XCTestCase {
             gen = 0
             epoch = 1
             admitted = 0
+            sid = ''
             while True:
                 fr = next_frame()
                 if fr is None:
@@ -79,10 +80,15 @@ final class ResidentHelperHostTests: XCTestCase {
                     if MODE == 'bad_audio_identity':
                         send_audio(g + 99, seq, ep, True, [100, -100, 200, -200])
                         continue
-                    send_ctrl('stage', generation=g, unit_seq=seq, epoch=ep, stage='encode')
-                    send_ctrl('stage', generation=g, unit_seq=seq, epoch=ep, stage='llm')
-                    send_ctrl('decision', generation=g, unit_seq=seq, epoch=ep, decision='speak', text='ok')
+                    send_ctrl('stage', generation=g, session_id=sid, unit_seq=seq, epoch=ep, stage='encode')
+                    send_ctrl('stage', generation=g, session_id=sid, unit_seq=seq, epoch=ep, stage='llm')
+                    send_ctrl('decision', generation=g, session_id=sid, unit_seq=seq, epoch=ep, decision='speak', text='ok',
+                              metrics={'ms_apm': 12.5, 'ms_llm_prefill': 18.0, 'ms_llm_decode': 42.0, 'pending_units': 1})
                     send_audio(g, seq, ep, True, [1234, -1234, 567, -567])
+                    send_ctrl('unit_metrics', generation=g, session_id=sid, unit_seq=seq, epoch=ep,
+                              metrics={'ms_apm': 12.5, 'ms_llm_prefill': 18.0, 'ms_llm_decode': 42.0,
+                                       'ms_tts': 95.5, 'ms_t2w_mel': 80.2, 'ms_t2w_vocoder': 65.1,
+                                       'ms_unit_wall': 320.0, 'pending_units': 0, 'rtf': 0.32})
                     admitted += 1
                     continue
 
@@ -98,16 +104,29 @@ final class ResidentHelperHostTests: XCTestCase {
                     gen += 1
                     epoch = 1
                     admitted = 0
-                    send_ctrl('session_ready', generation=gen, session_id=req['session_id'], epoch=epoch)
+                    sid = req['session_id']
+                    text_prompt = req.get('system_prompt', '')
+                    if MODE == 'echo_tuning':
+                        text_prompt = f"{req.get('llm_temperature')}:{req.get('tts_temperature')}:{req.get('max_new_speak_tokens_per_chunk')}:{req.get('listen_prob_scale')}"
+                    send_ctrl('session_ready', generation=gen, session_id=sid, epoch=epoch,
+                              kv={'kv_used': 80, 'kv_capacity': 4096, 'kv_system_preserved': 80, 'dropped_turns': 0, 'dropped_units': 0})
                     if MODE == 'prefetch_idle':
-                        send_ctrl('input_credit', generation=gen, session_id=req['session_id'],
+                        send_ctrl('input_credit', generation=gen, session_id=sid,
                                   next_unit_seq=1, epoch=epoch, prefetch=True)
                         time.sleep(0.05)
-                        send_ctrl('input_idle', generation=gen, session_id=req['session_id'],
+                        send_ctrl('input_idle', generation=gen, session_id=sid,
                                   next_unit_seq=1, epoch=epoch)
                     else:
-                        send_ctrl('input_credit', generation=gen, session_id=req['session_id'],
+                        send_ctrl('input_credit', generation=gen, session_id=sid,
                                   next_unit_seq=1, epoch=epoch, prefetch=False)
+                elif op == 'force_listen_on':
+                    epoch += 1
+                    send_ctrl('interrupted', generation=gen, session_id=sid, epoch=epoch)
+                    send_ctrl('force_listen', generation=gen, session_id=sid, epoch=epoch, enabled=True)
+                elif op == 'force_listen_off':
+                    send_ctrl('force_listen', generation=gen, session_id=sid, epoch=epoch, enabled=False)
+                elif op == 'update_runtime_params':
+                    send_ctrl('runtime_params', generation=gen, listen_prob_scale=req['listen_prob_scale'])
                 elif op == 'suspend':
                     epoch += 1
                     send_ctrl('suspending', generation=gen, session_id='s', epoch=epoch)
@@ -121,8 +140,10 @@ final class ResidentHelperHostTests: XCTestCase {
                     send_ctrl('input_credit', generation=gen, session_id='s',
                               next_unit_seq=admitted + 1, epoch=epoch, prefetch=False)
                 elif op == 'finish':
-                    send_ctrl('closed', generation=gen, session_id='s', epoch=epoch,
+                    send_ctrl('closed', generation=gen, session_id=sid, epoch=epoch,
                               admitted=admitted, committed=admitted, aborted=False)
+                elif op == 'unload_bundle':
+                    send_ctrl('bundle_unloaded')
                 elif op == 'shutdown':
                     send_ctrl('bye')
                     sys.exit(0)
@@ -385,6 +406,125 @@ final class ResidentHelperHostTests: XCTestCase {
         XCTAssertEqual(status2, 0)
         XCTAssertTrue(clean2)
         XCTAssertNil(reason2)
+    }
+
+    func testTypedSessionOptionsAndMetricsDecoding() async throws {
+        let exe = try makeMockHelper(mode: "normal")
+        let host: ResidentHelperHost
+        var cursor: AsyncStream<ResidentHelperHost.Event>.Iterator
+        (host, cursor) = makeHostStream()
+        addTeardownBlock { await MainActor.run { host.terminate() } }
+
+        try host.launch(executable: exe, log: FileHandle.nullDevice, operationTimeout: 5)
+        _ = try await waitControl("hello", &cursor)
+
+        try host.loadBundle(
+            modelPath: URL(fileURLWithPath: "/tmp/m.gguf"),
+            referenceAudio: URL(fileURLWithPath: "/tmp/r.wav"),
+            options: ResidentHelperHost.BundleLoadOptions(nCtx: 4096, nGpuLayers: 99, nThreads: 4, token2wavDevice: "gpu:0")
+        )
+        _ = try await waitControl("bundle_ready", &cursor)
+
+        try host.createSession(ResidentHelperHost.SessionOptions(
+            sessionId: "typed-1",
+            systemPrompt: "sys",
+            startupListen: 1,
+            overlapEncode: true,
+            listenProbScale: 1.5,
+            maxNewSpeakTokensPerChunk: 20,
+            llmTemperature: 0.4,
+            ttsTemperature: 0.6
+        ))
+        let ready = try await waitControl("session_ready", &cursor)
+        XCTAssertNotNil(ready["kv"])
+        _ = try await waitControl("input_credit", &cursor)
+        try host.pushPCM(Data(count: 32000))
+
+        var decodedDecision: ResidentHelperHost.UnitMetrics?
+        var decodedFinalMetrics: ResidentHelperHost.UnitMetrics?
+        while decodedFinalMetrics == nil {
+            guard let ev = await cursor.next() else {
+                return XCTFail("Stream ended before unit_metrics")
+            }
+            if case .reaped = ev { return XCTFail("Helper exited unexpectedly") }
+            if case .unresponsive(let reason) = ev { return XCTFail("Helper unresponsive: \(reason)") }
+            if let ctrl = ev.decodedControl {
+                switch ctrl {
+                case .decision(_, _, _, _, let kind, let text, let kv, let metrics):
+                    XCTAssertEqual(kind, .speak)
+                    XCTAssertEqual(text, "ok")
+                    XCTAssertNil(kv)
+                    decodedDecision = metrics
+                case .unitMetrics(_, _, _, _, let metrics):
+                    decodedFinalMetrics = metrics
+                default:
+                    break
+                }
+            }
+        }
+        XCTAssertEqual(decodedDecision?.msApm, 12.5)
+        XCTAssertEqual(decodedDecision?.msLlmPrefill, 18.0)
+        XCTAssertEqual(decodedDecision?.msLlmDecode, 42.0)
+        XCTAssertEqual(decodedDecision?.pendingUnits, 1)
+        XCTAssertNil(decodedDecision?.msVpm)
+        XCTAssertNil(decodedDecision?.msTts)
+
+        XCTAssertEqual(decodedFinalMetrics?.msTts, 95.5)
+        XCTAssertEqual(decodedFinalMetrics?.msT2wMel, 80.2)
+        XCTAssertEqual(decodedFinalMetrics?.msT2wVocoder, 65.1)
+        XCTAssertEqual(decodedFinalMetrics?.msUnitWall, 320.0)
+        XCTAssertEqual(decodedFinalMetrics?.pendingUnits, 0)
+        XCTAssertEqual(decodedFinalMetrics?.rtf, 0.32)
+
+        try host.finish()
+        _ = try await waitControl("closed", &cursor)
+        try host.unloadBundle()
+        _ = try await waitControl("bundle_unloaded", &cursor)
+        try host.shutdown()
+        let (status, clean, _) = try await waitReaped(&cursor)
+        XCTAssertEqual(status, 0)
+        XCTAssertTrue(clean)
+    }
+
+    func testTypedLifecycleCommands() async throws {
+        let exe = try makeMockHelper(mode: "normal")
+        let host: ResidentHelperHost
+        var cursor: AsyncStream<ResidentHelperHost.Event>.Iterator
+        (host, cursor) = makeHostStream()
+        addTeardownBlock { await MainActor.run { host.terminate() } }
+
+        try host.launch(executable: exe, log: FileHandle.nullDevice, operationTimeout: 5)
+        _ = try await waitControl("hello", &cursor)
+        try host.loadBundle(modelPath: URL(fileURLWithPath: "/tmp/m.gguf"), referenceAudio: URL(fileURLWithPath: "/tmp/r.wav"))
+        _ = try await waitControl("bundle_ready", &cursor)
+        try host.createSession(ResidentHelperHost.SessionOptions(sessionId: "typed-lifecycle"))
+        _ = try await waitControl("session_ready", &cursor)
+        _ = try await waitControl("input_credit", &cursor)
+
+        try host.suspend()
+        _ = try await waitControl("suspended", &cursor)
+        try host.resume()
+        _ = try await waitControl("resumed", &cursor)
+        _ = try await waitControl("input_credit", &cursor)
+        try host.setForceListen(true)
+        _ = try await waitControl("interrupted", &cursor)
+        let flOn = try await waitControl("force_listen", &cursor)
+        XCTAssertEqual(ResidentHelperHost.ControlEvent.parse(flOn),
+                       .forceListenChanged(generation: 1, sessionId: "typed-lifecycle", epoch: 4, enabled: true))
+        try host.setForceListen(false)
+        let flOff = try await waitControl("force_listen", &cursor)
+        XCTAssertEqual(ResidentHelperHost.ControlEvent.parse(flOff),
+                       .forceListenChanged(generation: 1, sessionId: "typed-lifecycle", epoch: 4, enabled: false))
+        try host.updateRuntimeParams(ResidentHelperHost.RuntimeParams(listenProbScale: 2.25))
+        let rp = try await waitControl("runtime_params", &cursor)
+        XCTAssertEqual(ResidentHelperHost.ControlEvent.parse(rp),
+                       .runtimeParamsUpdated(generation: 1, listenProbScale: 2.25))
+        try host.finish()
+        _ = try await waitControl("closed", &cursor)
+        try host.shutdown()
+        let (status, clean, _) = try await waitReaped(&cursor)
+        XCTAssertEqual(status, 0)
+        XCTAssertTrue(clean)
     }
 }
 

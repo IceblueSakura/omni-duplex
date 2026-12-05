@@ -13,10 +13,10 @@
 
 typedef int16_t unit[OD_PCM_INPUT_FRAMES];
 typedef struct output {
-    uint64_t frames, decisions;
+    uint64_t frames, decisions, unit_metrics;
     char text[8192];
     size_t text_size;
-    int nonzero, prefetches;
+    int nonzero, prefetches, saw_t2w_metrics;
 } output;
 
 static void read_unit(const char* path, unit samples) {
@@ -37,11 +37,29 @@ static od_event receive(od_session* session, od_event_kind target, output* seen)
             if (event.kind == OD_FAULTED) fprintf(stderr, "session fault: %.*s\n", (int)event.text_size, event.text);
             CHECK(event.kind != OD_FAULTED);
             if (event.kind == OD_DECISION && seen) {
-                CHECK(event.unit_seq == ++seen->decisions && event.has_kv);
+                const uint32_t req = OD_METRIC_APM | OD_METRIC_LLM_PREFILL | OD_METRIC_LLM_DECODE | OD_METRIC_PENDING;
+                CHECK(event.unit_seq == ++seen->decisions && event.has_kv && event.has_metrics);
+                CHECK((event.metrics.present & req) == req);
+                CHECK(!(event.metrics.present & (OD_METRIC_VPM | OD_METRIC_TTS)));
+                CHECK(event.metrics.ms_apm > 0.0 && event.metrics.ms_llm_prefill > 0.0 && event.metrics.ms_llm_decode > 0.0);
                 CHECK(event.text_size + 1 < sizeof seen->text - seen->text_size);
                 memcpy(seen->text + seen->text_size, event.text, event.text_size);
                 seen->text_size += event.text_size;
                 seen->text[seen->text_size++] = '\n';
+            }
+            if (event.kind == OD_UNIT_METRICS && seen) {
+                const uint32_t full = OD_METRIC_TTS | OD_METRIC_T2W_MEL | OD_METRIC_T2W_VOCODER |
+                                      OD_METRIC_UNIT_WALL | OD_METRIC_RTF;
+                CHECK(event.has_metrics);
+                CHECK((event.metrics.present & (OD_METRIC_UNIT_WALL | OD_METRIC_RTF)) ==
+                      (OD_METRIC_UNIT_WALL | OD_METRIC_RTF));
+                CHECK(event.metrics.ms_unit_wall > 0.0 && event.metrics.rtf > 0.0);
+                if ((event.metrics.present & full) == full) {
+                    CHECK(event.metrics.ms_tts > 0.0 && event.metrics.ms_t2w_mel > 0.0 &&
+                          event.metrics.ms_t2w_vocoder > 0.0);
+                    seen->saw_t2w_metrics = 1;
+                }
+                ++seen->unit_metrics;
             }
             if (event.kind == OD_AUDIO_PCM) {
                 CHECK(seen && event.pcm && event.frames > 0);
@@ -85,7 +103,7 @@ static output converse(od_session* session, unit* samples, size_t count, int pau
     CHECK(od_session_command(session, OD_FINISH) == OD_OK);
     const od_event closed = receive(session, OD_CLOSED, &result);
     CHECK(closed.admitted == count && closed.committed == count && !closed.aborted);
-    CHECK(result.decisions == count && result.frames > 0 && result.nonzero);
+    CHECK(result.decisions == count && result.frames > 0 && result.nonzero && result.saw_t2w_metrics);
     return result;
 }
 
@@ -120,6 +138,36 @@ int main(int argc, char** argv) {
     printf("PASS C ABI: two in-memory sessions, matching decisions and %llu PCM frames; suspend revoked credit\n",
            (unsigned long long)b.frames);
 
+    od_session *invalid = NULL;
+    options.session_id = "bad-llm-temp";
+    options.llm_temperature = -1.0f;
+    CHECK(od_session_create(bundle, &options, &invalid) == OD_INVALID_ARGUMENT && !invalid);
+    options = od_default_session_options();
+    options.session_id = "bad-tts-temp";
+    options.tts_temperature = 3.0f;
+    CHECK(od_session_create(bundle, &options, &invalid) == OD_INVALID_ARGUMENT && !invalid);
+    options = od_default_session_options();
+    options.session_id = "bad-chunk";
+    options.max_new_speak_tokens_per_chunk = 0;
+    CHECK(od_session_create(bundle, &options, &invalid) == OD_INVALID_ARGUMENT && !invalid);
+    options = od_default_session_options();
+    options.session_id = "bad-scale";
+    options.listen_prob_scale = 9.0f;
+    CHECK(od_session_create(bundle, &options, &invalid) == OD_INVALID_ARGUMENT && !invalid);
+
+    options = od_default_session_options();
+    options.session_id = "greedy";
+    options.startup_listen = 1;
+    options.llm_temperature = 0.0f;
+    options.tts_temperature = 0.0f;
+    options.max_new_speak_tokens_per_chunk = 12;
+    od_session* greedy = NULL;
+    CHECK(od_session_create(bundle, &options, &greedy) == OD_OK && greedy);
+    (void)converse(greedy, samples, count, 0);
+    CHECK(od_session_destroy(greedy) == OD_OK);
+    puts("PASS C ABI: invalid tuning options rejected, greedy tuning and unit metrics verified");
+
+    options = od_default_session_options();
     options.session_id = "abort";
     od_session* abort_session = NULL;
     CHECK(od_session_create(bundle, &options, &abort_session) == OD_OK);

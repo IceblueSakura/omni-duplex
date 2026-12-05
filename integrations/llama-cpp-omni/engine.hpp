@@ -31,6 +31,10 @@ struct SessionConfig {
     int startup_listen = 3;
     bool streaming = true;
     std::optional<SlidingWindow> sliding_window;
+    float listen_prob_scale = 1.0f;
+    int max_new_speak_tokens_per_chunk = 26;
+    float llm_temperature = 0.8f;
+    float tts_temperature = 0.8f;
 };
 
 struct UnitFlags {
@@ -47,6 +51,8 @@ struct Encoded {
     std::vector<float> embedding;
     int positions;
     std::vector<float> overview;
+    double ms_apm = 0.0;
+    std::optional<double> ms_vpm;
 };
 
 struct ConditionChunk {
@@ -69,13 +75,23 @@ struct Decoded {
     bool speaks = false;
     bool listen = false;
     bool finish_turn = false;
+    double ms_llm_prefill = 0.0;
+    double ms_llm_decode = 0.0;
 };
 
-struct Tokens { std::vector<std::int32_t> values; bool final = false; };
-struct Pcm { std::vector<float> samples; std::size_t windows = 0; bool final = false; };
+struct Tokens { std::vector<std::int32_t> values; bool final = false; double ms_tts = 0.0; };
+struct Pcm {
+    std::vector<float> samples;
+    std::size_t windows = 0;
+    bool final = false;
+    std::optional<double> ms_t2w_mel;
+    std::optional<double> ms_t2w_vocoder;
+};
 inline constexpr int sample_rate = 24000;
 inline constexpr int capture_rate = 16000;
 inline constexpr double max_listen_prob_scale = 8.0;
+inline constexpr int max_speak_tokens_per_chunk = 32;
+inline constexpr float max_sampling_temperature = 2.0f;
 
 // One loaded bundle can serve consecutive sessions without remapping weights.
 // The mutable inference contexts can be leased by at most one session.

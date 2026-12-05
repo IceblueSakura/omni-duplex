@@ -57,6 +57,7 @@ struct TokenEmbCache {
 omni_context* load_native_bundle(const BundleConfig&);
 void free_native_bundle(omni_context*);
 void clear_native_session(omni_context*);
+void configure_native_session(omni_context*, const SessionConfig&);
 bool apm_save_kv_snapshot(audition_ctx*, int ref_tokens, ApmKvSnapshot& out);
 bool apm_restore_kv_snapshot(audition_ctx*, const ApmKvSnapshot& snap);
 bool load_token_emb_cache(omni_context*, TokenEmbCache& out);
