@@ -6,19 +6,21 @@
 
 - Bundle 与会话句柄由创建它们的线程独占。加载权重、创建会话、KV 清理在该线程同步执行；`od_session_poll` 不等在途推理任务，正常无事件返回 `OD_AGAIN`。一个 poll 最多推进一次控制转移，出队和音频提交仍是不同的转移。
 - `od_session_push` 仅接收当前 `OD_INPUT_CREDIT` 的 `unit_seq`、`epoch` 和一秒单声道 PCM16，并复制输入。取消或暂停会撤销未使用许可。CPU 声码器期间最多允许一个前取单元，关闭重叠时只在上一单元结算后给许可。
+- `od_session_push_media` 额外接受最多 4 MiB JPEG/PNG 字节，仍只消费一张许可；`od_session_push` 等同于不带图像的调用。`od_bundle_set_vision` 必须在无会话租约时调用。`od_session_set_vision_tier` 遇到在途 `Encode` 返回 `OD_AGAIN`（接受、非重试），在该任务 join/retire 后且下次 Encode 前处理最新请求，并由 `OD_VISION_STATE` 报告结果。查询始终返回实际状态；耗时只计物理切换，不计排队。切换不改 epoch、不清空 KV。
 - `OD_AUDIO_PCM` 仅在 `AudioAccepted` 后交付，样本属于独立缓冲；指针和决策正文**借用到下一次成功的 poll 或销毁**，异步接收方须先复制。KV 与 `od_unit_metrics` 字段仅在各自的 `has_kv` / `has_metrics` 为非零时有效；未执行的阶段按 `od_unit_metrics.present` 位掩码省略，绝不填充假 `0`。
 - `OD_DECISION` 随 `has_metrics` 交付已完成的前置阶段耗时（`ms_apm`、`ms_vpm?`、`ms_llm_prefill`、`ms_llm_decode`、`pending_units`；若决策为 `OD_LISTEN` 则同步携带 `ms_unit_wall` 与 `rtf`）；发声单元在 Token2Wav 完成后追加发射 `OD_UNIT_METRICS`（附完整 `ms_tts`、`ms_t2w_mel`、`ms_t2w_vocoder`、`ms_unit_wall`、`pending_units`、`rtf`）。
 - `OD_CLOSED` 交付前已排空并释放会话对上下文的租约；Bundle 可立即创建下一轮。关闭汇总通过 `has_summary` 与 `summary.present` 标出有效字段。`OD_ABORT` 跳过尾音但仍须确认在途访问结束。`OD_QUARANTINED` 不得析构或复用资源；宿主须终止进程并等退出确认。
 - `od_bundle_options.progress_cb` 可选，由 `od_bundle_open` 在调用线程同步报告实际进入的阶段。回调应快速返回；`stage` 字符串仅在本次回调期间借用。
+- 旧版 options 前缀与返回旧布局的 ABI 符号仍受支持；新头文件中的 `od_default_*_options()` 调用返回扩展结构的 `_v2` 符号。
 
 ## 帧格式（v1）
 
-每帧为 `length:u32le` + `kind:u8` + `payload`；`length` 包含 kind，不含自身。stdin 最长 65,537 字节，stdout 最长 1 MiB；读取边界可切在任意字节。坏长度或断管终止进程，不能当作正常关闭。
+每帧为 `length:u32le` + `kind:u8` + `payload`；`length` 包含 kind，不含自身。控制负载最多 65,536 字节，stdin 帧长度最多 `1 + 28 + 32000 + 4 MiB`，stdout 帧长度最多 1 MiB；读取边界可切在任意字节。坏长度或断管终止进程，不能当作正常关闭。
 
 | kind | 负载 |
 |---|---|
 | `1` | UTF-8 JSON 对象，`v:1`，控制命令用 `op`，返回用 `event` |
-| `2` | stdin，`generation:u64le`、`unit_seq:u64le`、`epoch:u64le`、`flags:u32le`，随后恰好 16,000 个 PCM16LE 样本，`flags & 1` 强制该单元 Listen |
+| `2` | stdin，`generation:u64le`、`unit_seq:u64le`、`epoch:u64le`、`flags:u32le`，随后恰好 16,000 个 PCM16LE 样本（`flags & 1` 强制 Listen），剩余字节是可选 JPEG/PNG（最多 4 MiB；空尾部仍是原 PCM 帧） |
 | `3` | stdout，同前三个 `u64le`，后接 `final:u32le`（0/1）和非空 24 kHz 单声道 PCM16LE；帧数由长度推导 |
 
 `generation` 是 Helper 在成功创建会话后分配的进程内递增 ID，不可跨进程使用。同一进程内 `unit_seq` 和 `epoch` 会在新会话重新开始，故**不能只用两者匹配输入**。宿主还必须用进程身份隔离重启前的旧帧。
@@ -29,16 +31,23 @@
 2. `create_session` 接收非空 `session_id`，可选 `system_prompt`、`startup_listen`、配对的 `kv_high_water` / `kv_low_water`、布尔 `overlap_encode`，以及会话调参项 `listen_prob_scale`（`[0, 8]`，默认 `1.0`）、`max_new_speak_tokens_per_chunk`（`1..32`，默认 `26`）、`llm_temperature`（`[0, 2]`，默认 `0.8`）和 `tts_temperature`（`[0, 2]`，默认 `0.8`）。建立 KV 后发 `session_ready`（含 generation 与 `kv`），随后 `input_credit(next_unit_seq,epoch,prefetch)`。未收到许可不要发送 PCM。若提前发出的许可尚未使用、上一单元已排空，`input_idle` 用同一序号报告空闲，不是第二张许可。
 3. `interrupt`、`suspend`、`resume`、`force_listen_on`、`force_listen_off`、`update_runtime_params(listen_prob_scale)`、`finish`、`abort` 都需当前 `generation`。`interrupted` 表示新代次；`suspended` 只在已排空后发出，包含保留的 KV；`resumed` 之后才给新许可。`force_listen(enabled,epoch)` 确认持续 Listen 的开关；从关切到开时，先发 `interrupted`。更新开口倾向只影响之后的 LLM 任务。`decision` 与 `stage` 都带 `unit_seq`、`epoch`，旧文本不会以新代次发送；`decision` 与发声结束后的 `unit_metrics` 按真值/省略原则附带 `metrics`（仅输出实测字段：`ms_apm`、`ms_vpm`、`ms_llm_prefill`、`ms_llm_decode`、`ms_tts`、`ms_t2w_mel`、`ms_t2w_vocoder`、`ms_unit_wall`、`pending_units`、`rtf`）。
 4. `closed` 返回真实 `admitted`、`committed`、`aborted` 与 `summary_metrics`，此后可以不重载权重直接创建下一轮。仅在无会话时允许 `unload_bundle`（返回 `bundle_unloaded`）或 `shutdown`（发 `bye` 后退出）。`faulted(life:"quarantined")` 后 Helper 失败退出；上层仍须等待 reaped，不凭事件或管道 EOF 重开。
-5. `get_status` 不需要 `generation`，也不改变会话状态、输入许可或看门狗；有无 Bundle 或会话均可查询。返回 `status(bundle_loaded,session_active,generation,footprint_bytes?)`。`session_active` 表示仍有会话句柄（包括暂停与排空）；`generation` 为最近分配的会话 ID，从未创建时为 `0`。同步加载期间的查询和其他命令一样在加载结束后处理。
+5. `get_status` 不需要 `generation`，也不改变会话状态、输入许可或看门狗；有无 Bundle 或会话均可查询。返回 `status(bundle_loaded,session_active,generation,vision_loaded,footprint_bytes?)`。`session_active` 表示仍有会话句柄（包括暂停与排空），此时还返回 `vision_tier`、`vision_stride`；`generation` 为最近分配的会话 ID，从未创建时为 `0`。同步加载期间的查询和其他命令一样在加载结束后处理。
 6. `ack_playback(generation,unit_seq,epoch,played_frames)` 报告该输出单元实际播放的累计单声道样本帧数（24 kHz，不是字节数或已入播放队列的帧数）。四个字段都是无符号整数；成功返回 `playback_acked`，原样返回四个字段。活动、暂停排空和暂停时均可发，不消耗输入许可、不改变会话阶段或看门狗。相同值可重发；推进播放头时不能跳过同 epoch 内较早的、已交付但未完全确认的 KV 窗口内单元。帧数不得倒退或超过已交付值，也不得引用未交付、已淘汰或被打断的输出身份，否则返回 `rejected`。请在 `interrupt` 或切换到 `force_listen_on` **之前**发送最后的确认。暂停本身不撤销已交付 PCM 的确认资格。Swift 宿主会填入当前 generation，调用者应丢弃来自旧会话或旧 Helper 进程的播放回调。
 
 打断时，已完整确认的单元保留原输出；部分确认的单元保留 `floor(文本 token 数 × played_frames / 已交付帧数)` 个文本 token，并补轮次结束标记。结果为零时只保留原始用户输入和 Listen 结束标记。帧比例是文本前缀的近似，不是逐词对齐；只按 PCM 包的输出单元归属计数，尚在声码流水线缓冲且未交付 PCM 的单元不能确认。`audio_pcm.final` 是轮次结束标记，不是单元确认的前提；当前每个单元最多交付一个 PCM 包。
+
+### 视觉（可选）
+
+- `load_bundle(enable_vision: true)` 在 `apm` 和 `token2wav` 之间加载并报告 `vpm`；默认 `false`，不要求有视觉权重。`set_vision(enabled: bool)` 只接受已加载的空闲 Bundle，不附带 `generation`。会话结束后当前 VPM 权重可继续驻留，直到闲时卸载或创建纯音频会话。
+- `create_session(vision_tier?, vision_stride?)` 的默认档为 `audio_only`；`set_vision_tier(generation,tier,stride?)` 可在会话中显式切换。`full` 编码每张图（有效 stride `1`）；`throttled` 从第一张图锚定，每 `stride` 个输入单元取一帧（`2..30`，默认 `3`；无图的单元仍计节拍）；`audio_only` 不编码图像并卸载 VPM（有效 stride `0`）。同档同 stride 重发不重置节拍。只使用单张 overview；无图、跳帧或纯音频时不输出 `ms_vpm`。`suspend` 仍是独立的排空/暂停操作，不隐式切换档位。
+- 两种 `set_vision*` 都返回 `vision_state(vision_loaded,ms_transition?,footprint_bytes?)`。会话事件另带 `generation`、`session_id`、`tier`、`stride`。若须等待 `Encode`，先返回旧的实际状态和 `pending: true`；完成时再返回一次实际状态并重新采样内存（失败另发 `rejected`）。只有真实加载或卸载才有 `ms_transition`。
+- Swift 的 `pushMedia(pcm16le:imageBytes:)`、`setVision(enabled:)`、`setVisionTier(_:stride:)` 对应上述操作；原 `pushPCM` 与纯音频 JSON 不变。
 
 `kv` 包含 `kv_used`、`kv_capacity`、`kv_system_preserved`、`dropped_turns`、`dropped_units`，以及三个从 `0` 开始的无符号累计字段：`kv_revision`（每次回滚或滑窗淘汰递增）、`rolled_back_units`（改写了助手输出的单元数）、`rolled_back_tokens`（移除的助手文本 token 数，不含控制标记）。打断会先关闭旧 writer 的提交资格，等待 worker 退出后截断 KV 并依序重新 prefill 所有受影响的保留输入与输出。`interrupted` 若在排空前发出则省略 `kv`；后续 KV 样本才反映恢复后的状态。滑窗也从保留系统前缀重算幸存单元，不移位复用已受淘汰上下文影响的 KV 行。
 
 验证分层：`ctest --preset native -R kv_interleave` 检查无模型账本、部分播放和写入屏障；设置 `TLA2TOOLS_JAR` 后，用 `python3 tests/check_kv_interleave_trace.py build/native/omni_kv_interleave_tests` 把整事件的 C++ 轨迹重放到 `KvInterleave` 的两组配置中。TLC 不建模 token 或音频数值；实际 prefill 与协议另由真实权重探针 `omni_c_api_probe` 和 `scripts/verify_duplex_helper.py` 验证。
 
-`bundle_ready`、`session_ready`、`unit_metrics`、`resumed`、`closed`、`bundle_unloaded` 与 `status` 各自在发送前采样当前 Helper 进程的 macOS `task_vm_info.phys_footprint`（`footprint_bytes`，整数，单位为字节）。非 macOS 或查询失败时省略，不复用旧值。
+`bundle_ready`、`session_ready`、`unit_metrics`、`resumed`、`closed`、`bundle_unloaded`、`status` 与 `vision_state` 各自在发送前采样当前 Helper 进程的 macOS `task_vm_info.phys_footprint`（`footprint_bytes`，整数，单位为字节）。非 macOS 或查询失败时省略，不复用旧值。
 
 `closed.summary_metrics` 的字段只在有真实计数或测量时发送：
 
@@ -75,6 +84,8 @@ swift build --package-path macos/SessionHost --scratch-path build/session-host
 python3 scripts/verify_duplex_helper.py --helper build/native/omni-duplex-helper \
   --swift-host build/session-host/debug/omni-helper-check \
   --upstream ../llama.cpp-omni --model "$MODEL" --output build/helper-smoke
+python3 scripts/verify_vision_feasibility.py --helper build/native/omni-duplex-helper \
+  --upstream ../llama.cpp-omni --model "$MODEL" --output /tmp/omni-f1-1a-verify
 
 # 生成可搬移的 Contents 相对布局（需要 CMake >=3.21）：
 cmake -DHELPER=build/native/omni-duplex-helper -DSTAGE=build/helper-stage \

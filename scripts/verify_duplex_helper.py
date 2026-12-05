@@ -16,7 +16,8 @@ from verify_native_audio import require
 PREFIX = struct.Struct('<QQQI')
 LIMIT = 1024 * 1024
 LOAD_STAGES = ('validating', 'llm', 'tts', 'apm', 'token2wav', 'warming_up')
-FOOTPRINT_EVENTS = {'bundle_ready', 'session_ready', 'unit_metrics', 'resumed', 'closed', 'bundle_unloaded', 'status'}
+FOOTPRINT_EVENTS = {'bundle_ready', 'session_ready', 'unit_metrics', 'resumed', 'closed', 'bundle_unloaded', 'status',
+                    'vision_state'}
 
 
 def packet(kind, data):
@@ -33,9 +34,9 @@ class Helper:
         self.proc.stdin.write(packet(1, body))
         await self.proc.stdin.drain()
 
-    async def input_pcm(self, credit, pcm, generation=None, flags=0):
+    async def input_pcm(self, credit, pcm, generation=None, flags=0, *, image=b''):
         body = PREFIX.pack(generation if generation is not None else credit['generation'],
-                           credit['next_unit_seq'], credit['epoch'], flags) + pcm
+                           credit['next_unit_seq'], credit['epoch'], flags) + pcm + image
         frame = packet(2, body)
         # Exercise partial header/payload transport, not a read=frame assumption.
         for piece in (frame[:2], frame[2:3001], frame[3001:]):
@@ -85,7 +86,9 @@ class Helper:
         generation = ready['generation']
         require(ready['session_id'] == label and ready['kv']['kv_used'] == ready['kv']['kv_system_preserved'], 'bad ready')
         credit = await self.receive('input_credit')
-        await self.status(loaded=True, active=True, generation=generation)
+        status = await self.status(loaded=True, active=True, generation=generation)
+        require(status.get('vision_loaded') is False and status.get('vision_tier') == 'audio_only'
+                and status.get('vision_stride') == 0, f'default session loaded vision: {status}')
         if old_generation is not None:
             await self.input_pcm(credit, inputs[0], generation=old_generation)
             rejected = await self.receive('rejected')
@@ -131,6 +134,7 @@ class Helper:
             and e['metrics'].get('rtf', 0) > 0
             for e in unit_metrics_events
         ), 'missing speaking unit_metrics payload')
+        require(all('ms_vpm' not in e['metrics'] for e in unit_metrics_events), 'audio-only VPM metric')
         require(any(e['nonzero'] for e in audio) and all(e['epoch'] == credit['epoch'] for e in audio), 'no fresh audible PCM')
         summary = closed['summary_metrics']
         require(summary['total_units'] == len(inputs) and all(
@@ -282,6 +286,7 @@ async def run(args):
             ), f'bad bundle loading progress: {progress}')
             print(f'PASS bundle_loading: {" -> ".join(LOAD_STAGES)}', flush=True)
             loaded_status = await client.status(loaded=True, active=False, generation=0)
+            require(loaded_status.get('vision_loaded') is False, 'default bundle loaded vision')
             if sys.platform == 'darwin':
                 require(loaded_status['footprint_bytes'] > cold['footprint_bytes'], 'model load did not change status footprint')
             inputs = fixtures(assets)

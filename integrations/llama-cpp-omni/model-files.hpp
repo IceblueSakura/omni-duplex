@@ -20,7 +20,7 @@ inline BundleConfig bundle_files(const std::filesystem::path& model, const std::
     }
     return {.model = input_file(model), .audio_model = input_file(root / "audio/MiniCPM-o-4_5-audio-F16.gguf"),
             .tts_model = input_file(root / "tts/MiniCPM-o-4_5-tts-F16.gguf"), .voice = input_file(reference),
-            .vision_model = vision ? input_file(root / "vision/MiniCPM-o-4_5-vision-F16.gguf") : ""};
+            .vision_model = (root / "vision/MiniCPM-o-4_5-vision-F16.gguf").string(), .enable_vision = vision};
 }
 
 } // namespace omni::staged

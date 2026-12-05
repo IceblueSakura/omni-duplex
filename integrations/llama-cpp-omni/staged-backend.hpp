@@ -24,12 +24,29 @@ public:
     LlamaBackend(RuntimeId id, const std::vector<FileUnit>& inputs, Id count, ModelBundle& bundle,
                  const SessionConfig& config, bool overlap_encode)
         : id_(id), inputs_(inputs), count_(count), session_(bundle, config), streaming_(config.streaming),
-          overlap_encode_(overlap_encode) {}
+          overlap_encode_(overlap_encode), vision_stride_(session_.vision_loaded() ? 1 : 0) {}
 
-    void capture(std::vector<std::int16_t> unit, UnitFlags flags = {}) {
+    void capture(std::vector<std::int16_t> unit, UnitFlags flags = {}, std::vector<std::uint8_t> image = {}) {
         capture_ = std::move(unit);
         capture_flags_ = flags;
+        capture_image_ = std::move(image);
     }
+
+    bool set_vision_stride(int stride) {
+        if (encode_pending()) throw std::logic_error("VPM transition requires a retired Encode job");
+        const bool changed = session_.set_vision_loaded(stride != 0);
+        if (vision_stride_ != stride) {
+            vision_stride_ = stride;
+            vision_phase_.reset();
+        }
+        return changed;
+    }
+    bool vision_loaded() const {
+        // Residency cannot change during Encode. The effective stride was
+        // published only after the last successful physical transition.
+        return encode_pending() ? vision_stride_ != 0 : session_.vision_loaded();
+    }
+    int vision_stride() const { return vision_stride_; }
 
     bool open_turn() const { return session_.open_turn(epoch_); }
     std::optional<KvTelemetry> maintain_kv() { return session_.maintain_kv(); }
@@ -68,9 +85,12 @@ public:
             if (encoded_ || (speech_.token && (!overlap_encode_ || speech_.token->job.stage != Stage::T2W))) {
                 return SubmitStatus::CapacityExceeded;
             }
-            line.work = std::async(std::launch::async, [this, job]() -> Payload {
+            std::vector<std::uint8_t> image;
+            if (select_image(!capture_image_.empty())) image.swap(capture_image_);
+            else if (!capture_image_.empty()) capture_image_ = std::vector<std::uint8_t>{};
+            line.work = std::async(std::launch::async, [this, job, image = std::move(image)]() -> Payload {
                 // APM is input state: it neither reads nor switches the acoustic epoch.
-                return inputs_.empty() ? session_.encode(capture_) : session_.encode(inputs_[job.id - 1]);
+                return inputs_.empty() ? session_.encode(capture_, image) : session_.encode(inputs_[job.id - 1]);
             });
         } else {
             if (encode_.token) return SubmitStatus::CapacityExceeded;
@@ -151,15 +171,27 @@ public:
     void clear() { payload_.emplace<std::monostate>(); }
 
 private:
+    bool select_image(bool supplied) {
+        if (vision_stride_ <= 1) return vision_stride_ == 1 && supplied;
+        // Anchor to the first image, then count all input units, including audio-only gaps.
+        if (!vision_phase_ && !supplied) return false;
+        const auto phase = vision_phase_.value_or(0);
+        vision_phase_ = (phase + 1) % vision_stride_;
+        return supplied && phase == 0;
+    }
+
     Lane& lane(Stage stage) { return stage == Stage::Encode ? encode_ : speech_; }
     RuntimeId id_;
     const std::vector<FileUnit>& inputs_;
     Id count_;
     std::vector<std::int16_t> capture_;
     UnitFlags capture_flags_;
+    std::vector<std::uint8_t> capture_image_;
     DuplexSession session_;
     bool streaming_;
     bool overlap_encode_;
+    int vision_stride_;
+    std::optional<int> vision_phase_;
     bool force_listen_ = false;
     float listen_prob_scale_ = 1.0f;
     std::atomic_bool vocoder_started_{};

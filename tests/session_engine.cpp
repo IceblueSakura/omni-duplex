@@ -27,12 +27,15 @@ ModelBundle::~ModelBundle() = default;
 struct DuplexSession::Impl { std::uint64_t epoch = 1; bool open = false; };
 DuplexSession::DuplexSession(ModelBundle&, const SessionConfig&) : impl_(std::make_unique<Impl>()) {}
 DuplexSession::~DuplexSession() = default;
+bool DuplexSession::vision_loaded() const { return false; }
 void DuplexSession::enter_epoch(std::uint64_t epoch) {
     if (impl_->epoch != epoch) { impl_->open = false; impl_->epoch = epoch; }
 }
 bool DuplexSession::open_turn(std::uint64_t epoch) const { return impl_->open && impl_->epoch == epoch; }
 Encoded DuplexSession::encode(const FileUnit&) { gate("Encode"); return {{1}, 1, {}}; }
-Encoded DuplexSession::encode(const std::vector<std::int16_t>&) { throw std::logic_error("unexpected capture"); }
+Encoded DuplexSession::encode(const std::vector<std::int16_t>&, const std::vector<std::uint8_t>&) {
+    throw std::logic_error("unexpected capture");
+}
 void DuplexSession::set_listen_prob_scale(float) {}
 Decoded DuplexSession::decode(Encoded&, bool last, UnitFlags flags) {
     gate("LLM");

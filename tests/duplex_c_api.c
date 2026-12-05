@@ -107,6 +107,11 @@ static output converse(od_session* session, unit* samples, size_t count, int pau
     CHECK(ready.has_kv && ready.kv.used == ready.kv.system_preserved && ready.kv.used > 0);
     od_event credit = receive(session, OD_INPUT_CREDIT, NULL);
     CHECK(od_session_push(session, credit.unit_seq, credit.epoch, samples[0], OD_PCM_INPUT_FRAMES - 1, 0) == OD_INVALID_ARGUMENT);
+    const uint8_t dummy = 0;
+    CHECK(od_session_push_media(session, credit.unit_seq, credit.epoch, samples[0], OD_PCM_INPUT_FRAMES,
+                                NULL, 1, 0) == OD_INVALID_ARGUMENT);
+    CHECK(od_session_push_media(session, credit.unit_seq, credit.epoch, samples[0], OD_PCM_INPUT_FRAMES,
+                                &dummy, OD_MAX_IMAGE_BYTES + 1, 0) == OD_INVALID_ARGUMENT);
     if (pause) {
         CHECK(od_session_command(session, OD_SUSPEND) == OD_OK);
         const od_event suspended = receive(session, OD_SUSPENDED, NULL);
@@ -119,7 +124,13 @@ static output converse(od_session* session, unit* samples, size_t count, int pau
     }
     for (size_t i = 0; i < count; ++i) {
         CHECK(credit.unit_seq == i + 1);
-        CHECK(od_session_push(session, credit.unit_seq, credit.epoch, samples[i], OD_PCM_INPUT_FRAMES, 0) == OD_OK);
+        if (i == 0) {
+            // Audio-only never even attempts to decode this non-image.
+            CHECK(od_session_push_media(session, credit.unit_seq, credit.epoch, samples[i], OD_PCM_INPUT_FRAMES,
+                                        &dummy, 1, 0) == OD_OK);
+        } else {
+            CHECK(od_session_push(session, credit.unit_seq, credit.epoch, samples[i], OD_PCM_INPUT_FRAMES, 0) == OD_OK);
+        }
         CHECK(od_session_push(session, credit.unit_seq, credit.epoch, samples[i], OD_PCM_INPUT_FRAMES, 0) == OD_BLOCKED);
         credit = receive(session, OD_INPUT_CREDIT, &result);
     }
@@ -260,7 +271,7 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < count; ++i) read_unit(argv[i+3], samples[i]);
 
     od_bundle_options config = od_default_bundle_options();
-    CHECK(!config.progress_cb && !config.progress_user_data);
+    CHECK(!config.progress_cb && !config.progress_user_data && config.enable_vision == 0);
     size_t stages_seen = 0;
     config.progress_cb = bundle_progress;
     config.progress_user_data = &stages_seen;
@@ -274,12 +285,23 @@ int main(int argc, char** argv) {
     CHECK(od_bundle_open(&config, &bundle) == OD_OK && bundle);
     CHECK(stages_seen == sizeof load_stages / sizeof load_stages[0]);
     puts("PASS C ABI: ordered bundle loading stages");
+    int32_t loaded = -1, stride = -1;
+    od_vision_tier tier = OD_VISION_FULL;
+    double transition_ms = -1;
+    CHECK(od_bundle_vision_loaded(bundle, &loaded) == OD_OK && loaded == 0);
+    CHECK(od_bundle_set_vision(bundle, 0, &transition_ms) == OD_OK && transition_ms == 0);
 
     od_session_options options = od_default_session_options();
+    CHECK(options.vision_tier == OD_VISION_AUDIO_ONLY && options.vision_stride == 3);
     options.session_id = "first";
     options.startup_listen = 1;
     od_session *first = NULL, *second = NULL;
     CHECK(od_session_create(bundle, &options, &first) == OD_OK);
+    CHECK(od_bundle_set_vision(bundle, 0, NULL) == OD_BLOCKED);
+    CHECK(od_session_set_vision_tier(first, OD_VISION_THROTTLED, 1, NULL) == OD_INVALID_ARGUMENT);
+    CHECK(od_session_set_vision_tier(first, OD_VISION_THROTTLED, 31, NULL) == OD_INVALID_ARGUMENT);
+    CHECK(od_session_vision_state(first, &loaded, &tier, &stride) == OD_OK && !loaded && tier == OD_VISION_AUDIO_ONLY && !stride);
+    puts("PASS C ABI: audio-only vision defaults, idle lease fence and throttled stride validation");
     options.session_id = "second";
     CHECK(od_session_create(bundle, &options, &second) == OD_BLOCKED && !second);
     const output a = converse(first, samples, count, 1);

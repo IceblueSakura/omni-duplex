@@ -71,6 +71,8 @@ final class ResidentHelperHostTests: XCTestCase {
             admitted = 0
             sid = ''
             loaded = False
+            vision_loaded = False
+            tier, stride = 'audio_only', 0
             while True:
                 fr = next_frame()
                 if fr is None:
@@ -78,6 +80,10 @@ final class ResidentHelperHostTests: XCTestCase {
                 kind, body = fr
                 if kind == 2:
                     g, seq, ep, flags = struct.unpack('<QQQI', body[:28])
+                    if MODE == 'vision':
+                        assert (g, seq, ep, flags) == (gen, 1, epoch, 1)
+                        assert body[28:32028] == bytes([0x2a]) * 32000
+                        assert body[32028:] == bytes([0x3b]) * 66000
                     if MODE == 'bad_audio_identity':
                         send_audio(g + 99, seq, ep, True, [100, -100, 200, -200])
                         continue
@@ -97,8 +103,13 @@ final class ResidentHelperHostTests: XCTestCase {
                 op = req['op']
                 if op == 'get_status':
                     assert 'generation' not in req
+                    vision = {}
+                    if MODE == 'vision':
+                        vision = dict(vision_loaded=vision_loaded)
+                        if sid:
+                            vision.update(vision_tier=tier, vision_stride=stride)
                     send_ctrl('status', bundle_loaded=loaded, session_active=bool(sid), generation=gen,
-                              footprint_bytes=124500 if sid else 22456)
+                              footprint_bytes=124500 if sid else 22456, **vision)
                 elif op == 'load_bundle':
                     send_ctrl('bundle_loading', stage='validating', progress=0.0)
                     if MODE == 'hang_load':
@@ -107,12 +118,23 @@ final class ResidentHelperHostTests: XCTestCase {
                     send_ctrl('bundle_loading', stage='llm', progress=0.25)
                     send_ctrl('bundle_loading', stage='warming_up')
                     loaded = True
+                    if MODE == 'vision':
+                        assert req['enable_vision'] is True
+                        vision_loaded = True
                     send_ctrl('bundle_ready', footprint_bytes=123456)
+                elif op == 'set_vision':
+                    assert loaded and not sid and 'generation' not in req and req['enabled'] is False
+                    vision_loaded = False
+                    send_ctrl('vision_state', vision_loaded=False, ms_transition=3.5, footprint_bytes=123100)
                 elif op == 'create_session':
                     gen += 1
                     epoch = 1
                     admitted = 0
                     sid = req['session_id']
+                    if MODE == 'vision':
+                        assert req['vision_tier'] == 'throttled' and req['vision_stride'] == 4
+                        tier, stride = 'throttled', 4
+                        vision_loaded = True
                     text_prompt = req.get('system_prompt', '')
                     if MODE == 'echo_tuning':
                         text_prompt = f"{req.get('llm_temperature')}:{req.get('tts_temperature')}:{req.get('max_new_speak_tokens_per_chunk')}:{req.get('listen_prob_scale')}"
@@ -135,6 +157,14 @@ final class ResidentHelperHostTests: XCTestCase {
                     send_ctrl('force_listen', generation=gen, session_id=sid, epoch=epoch, enabled=False)
                 elif op == 'update_runtime_params':
                     send_ctrl('runtime_params', generation=gen, listen_prob_scale=req['listen_prob_scale'])
+                elif op == 'set_vision_tier':
+                    assert req['generation'] == gen and req['tier'] == 'audio_only' and 'stride' not in req
+                    send_ctrl('vision_state', generation=gen, session_id=sid, tier=tier, stride=stride,
+                              vision_loaded=True, pending=True, footprint_bytes=125000)
+                    tier, stride = 'audio_only', 0
+                    vision_loaded = False
+                    send_ctrl('vision_state', generation=gen, session_id=sid, tier=tier, stride=stride,
+                              vision_loaded=False, ms_transition=2.5, footprint_bytes=124500)
                 elif op == 'ack_playback':
                     assert req['generation'] == gen and req['epoch'] == 1 and req['unit_seq'] == 1
                     send_ctrl('playback_acked', generation=gen, unit_seq=req['unit_seq'],
@@ -474,6 +504,50 @@ final class ResidentHelperHostTests: XCTestCase {
         XCTAssertEqual(status2, 0)
         XCTAssertTrue(clean2)
         XCTAssertNil(reason2)
+    }
+
+    func testVisionControlsAndMediaFramePreserveCredit() async throws {
+        typealias Control = ResidentHelperHost.ControlEvent
+        let (host, start) = makeHostStream()
+        var cursor = start
+        addTeardownBlock { await MainActor.run { host.terminate() } }
+        try host.launch(executable: makeMockHelper(mode: "vision"), log: .standardError, operationTimeout: 5)
+        _ = try await waitControl("hello", &cursor)
+        XCTAssertThrowsError(try host.setVision(enabled: true))
+        try host.loadBundle(modelPath: URL(fileURLWithPath: "/model.gguf"),
+                            referenceAudio: URL(fileURLWithPath: "/voice.wav"), options: .init(enableVision: true))
+        _ = try await waitControl("bundle_ready", &cursor)
+        try host.setVision(enabled: false)
+        let idle = try await waitControl("vision_state", &cursor)
+        XCTAssertEqual(Control.parse(idle), .visionState(generation: nil, sessionId: nil, visionLoaded: false,
+                                                        tier: nil, stride: nil, msTransition: 3.5, footprintBytes: 123100))
+
+        try host.createSession(.init(sessionId: "camera", visionTier: .throttled, visionStride: 4))
+        _ = try await waitControl("input_credit", &cursor)
+        XCTAssertThrowsError(try host.setVision(enabled: false))
+        try host.setVisionTier(.audioOnly)
+        let pending = try await waitControl("vision_state", &cursor)
+        XCTAssertEqual(Control.parse(pending), .visionState(generation: 1, sessionId: "camera", visionLoaded: true,
+                                                            tier: .throttled, stride: 4, msTransition: nil,
+                                                            footprintBytes: 125000, pending: true))
+        let completed = try await waitControl("vision_state", &cursor)
+        XCTAssertEqual(Control.parse(completed), .visionState(generation: 1, sessionId: "camera", visionLoaded: false,
+                                                              tier: .audioOnly, stride: 0, msTransition: 2.5, footprintBytes: 124500))
+        try host.getStatus()
+        let status = try await waitControl("status", &cursor)
+        XCTAssertEqual(Control.parse(status), .status(bundleLoaded: true, sessionActive: true, generation: 1,
+                                                      footprintBytes: 124500, visionLoaded: false, visionTier: .audioOnly, visionStride: 0))
+
+        let pcm = Data(repeating: 0x2a, count: 32000)
+        XCTAssertThrowsError(try host.pushMedia(pcm16le: pcm, imageBytes: Data(count: 4 * 1024 * 1024 + 1)))
+        try host.pushMedia(pcm16le: pcm, imageBytes: Data(repeating: 0x3b, count: 66000), forceListen: true)
+        _ = try await waitControl("unit_metrics", &cursor)
+        try host.finish()
+        _ = try await waitControl("closed", &cursor)
+        try host.shutdown()
+        let (exit, clean, _) = try await waitReaped(&cursor)
+        XCTAssertEqual(exit, 0)
+        XCTAssertTrue(clean)
     }
 
     func testTypedSessionOptionsAndMetricsDecoding() async throws {

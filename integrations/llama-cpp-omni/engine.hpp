@@ -24,7 +24,8 @@ struct BundleConfig {
     std::string voice;
     int gpu_layers = 99;
     std::string vocoder_device = "gpu:0";
-    std::string vision_model; // empty for audio-only sessions
+    std::string vision_model; // optional path; may be absent on disk until requested
+    bool enable_vision = false;
     int n_ctx = 4096;
     int n_threads = 4;
 };
@@ -121,6 +122,8 @@ public:
     ~ModelBundle();
     ModelBundle(const ModelBundle&) = delete;
     ModelBundle& operator=(const ModelBundle&) = delete;
+    bool set_vision_loaded(bool enabled); // idle only; returns whether state changed
+    bool vision_loaded() const;
 
 private:
     friend class DuplexSession;
@@ -129,7 +132,7 @@ private:
 };
 
 // Encode exclusively uses APM (and optionally VPM) and may overlap CPU
-// vocoder work for audio-only input. Serialize all other calls. Retire all
+// vocoder work. Change VPM residency only without an Encode job. Retire all
 // jobs before destruction; a quarantined device must not be reset or reused.
 class DuplexSession {
 public:
@@ -139,7 +142,9 @@ public:
     void enter_epoch(std::uint64_t epoch);
     bool open_turn(std::uint64_t epoch) const; // only query after worker retirement
     Encoded encode(const FileUnit& input);
-    Encoded encode(const std::vector<std::int16_t>& input);
+    Encoded encode(const std::vector<std::int16_t>& input, const std::vector<std::uint8_t>& image_bytes = {});
+    bool set_vision_loaded(bool enabled);
+    bool vision_loaded() const;
     void set_listen_prob_scale(float scale); // serialize with decode
     Decoded decode(Encoded& input, bool last_input, UnitFlags flags = {});
     void begin_llm(); // owner, before dispatch

@@ -31,8 +31,10 @@ namespace {
 using json = nlohmann::json;
 using Bytes = std::vector<std::uint8_t>;
 constexpr std::uint8_t control = 1, input_pcm = 2, output_pcm = 3;
-constexpr std::size_t max_input = 65536 + 1, max_output = 1024 * 1024;
 constexpr std::size_t pcm_prefix = 28; // generation, seq, epoch, flags
+constexpr std::size_t pcm_input_size = pcm_prefix + 2 * OD_PCM_INPUT_FRAMES;
+constexpr std::size_t max_control = 65536, max_output = 1024 * 1024;
+constexpr std::size_t max_input = 1 + pcm_input_size + OD_MAX_IMAGE_BYTES;
 
 std::optional<uint64_t> current_footprint_bytes() {
 #ifdef __APPLE__
@@ -120,7 +122,7 @@ public:
 
 private:
     void send(uint8_t kind, std::span<const uint8_t> data) const {
-        if (data.size() >= (kind == control ? max_input : max_output)) throw std::runtime_error("Helper output too large");
+        if (data.size() > (kind == control ? max_control : max_output - 1)) throw std::runtime_error("Helper output too large");
         Bytes header;
         append_le(header, static_cast<uint32_t>(data.size() + 1));
         header.push_back(kind);
@@ -196,6 +198,15 @@ std::string c_string(std::string value) {
     return value;
 }
 
+constexpr std::array vision_tiers{"audio_only", "throttled", "full"};
+
+od_vision_tier parse_tier(std::string_view name) {
+    for (std::size_t i = 0; i < vision_tiers.size(); ++i) {
+        if (name == vision_tiers[i]) return static_cast<od_vision_tier>(i);
+    }
+    throw std::invalid_argument("unknown vision tier");
+}
+
 class Helper {
 public:
     void run() {
@@ -227,20 +238,50 @@ private:
         reject(op, *od_last_error() ? od_last_error() : "command unavailable");
     }
 
+    void add_vision(json& fields, const char* tier_key, const char* stride_key) const {
+        int32_t loaded = 0;
+        if (session_) {
+            od_vision_tier tier;
+            int32_t stride;
+            const auto result = od_session_vision_state(session_, &loaded, &tier, &stride);
+            if (result != OD_OK) throw std::logic_error("cannot read live session vision state");
+            fields[tier_key] = vision_tiers.at(tier);
+            fields[stride_key] = stride;
+        } else if (bundle_ && od_bundle_vision_loaded(bundle_, &loaded) != OD_OK) {
+            throw std::logic_error("cannot read bundle vision state");
+        }
+        fields["vision_loaded"] = loaded != 0;
+    }
+
+    void vision_state(double transition_ms, bool pending = false) const {
+        json fields = json::object();
+        if (session_) {
+            fields["generation"] = generation_;
+            fields["session_id"] = session_id_;
+        }
+        add_vision(fields, "tier", "stride");
+        if (transition_ms > 0) fields["ms_transition"] = transition_ms;
+        if (pending) fields["pending"] = true;
+        add_footprint(fields);
+        frames_.event("vision_state", std::move(fields));
+    }
+
     void receive(std::span<const uint8_t> frame) {
         const auto body = frame.subspan(1);
         if (frame.front() == input_pcm) {
-            if (!session_ || body.size() != pcm_prefix + 2 * OD_PCM_INPUT_FRAMES || le<uint64_t>(body) != generation_) {
+            if (!session_ || body.size() < pcm_input_size || le<uint64_t>(body) != generation_) {
                 reject("push_unit", "invalid PCM or stale session generation");
                 return;
             }
             std::array<int16_t, OD_PCM_INPUT_FRAMES> pcm;
             for (std::size_t i = 0; i < pcm.size(); ++i) pcm[i] = static_cast<int16_t>(le<uint16_t>(body, pcm_prefix + i * 2));
-            checked("push_unit", od_session_push(session_, le<uint64_t>(body, 8), le<uint64_t>(body, 16), pcm.data(),
-                                                  pcm.size(), le<uint32_t>(body, 24)));
+            const auto image = body.subspan(pcm_input_size);
+            checked("push_unit", od_session_push_media(session_, le<uint64_t>(body, 8), le<uint64_t>(body, 16), pcm.data(),
+                                                        pcm.size(), image.data(), image.size(), le<uint32_t>(body, 24)));
             return;
         }
         if (frame.front() != control) { reject("", "unknown input frame type"); return; }
+        if (body.size() > max_control) { reject("", "control frame exceeds 65536 bytes"); return; }
         const auto request = json::parse(body.begin(), body.end(), nullptr, false);
         std::string op;
         try {
@@ -258,6 +299,7 @@ private:
         if (op == "get_status") {
             json fields{{"bundle_loaded", bundle_ != nullptr}, {"session_active", session_ != nullptr},
                         {"generation", generation_}};
+            add_vision(fields, "vision_tier", "vision_stride");
             add_footprint(fields);
             frames_.event("status", std::move(fields));
         } else if (op == "load_bundle") {
@@ -281,6 +323,7 @@ private:
             options.n_ctx = field_int(request, "n_ctx", options.n_ctx);
             options.n_gpu_layers = field_int(request, "n_gpu_layers", options.n_gpu_layers);
             options.n_threads = field_int(request, "n_threads", options.n_threads);
+            options.enable_vision = request.value("enable_vision", false);
             const auto device = c_string(request.value("token2wav_device", std::string(options.token2wav_device)));
             options.token2wav_device = device.c_str();
             options.progress_user_data = &frames_;
@@ -295,6 +338,12 @@ private:
             json fields = json::object();
             add_footprint(fields);
             frames_.event("bundle_ready", std::move(fields));
+        } else if (op == "set_vision") {
+            if (!bundle_ || session_) { reject(op, "requires a loaded, idle bundle"); return; }
+            double ms = 0;
+            const auto result = od_bundle_set_vision(bundle_, request.at("enabled").get<bool>(), &ms);
+            if (result == OD_OK) vision_state(ms);
+            else checked(op, result);
         } else if (op == "unload_bundle" || op == "shutdown") {
             if (session_) { reject(op, "close the active session first"); return; }
             if (bundle_) {
@@ -314,7 +363,7 @@ private:
         } else if (op == "create_session") {
             if (!bundle_ || session_) { reject(op, "requires a loaded, idle bundle"); return; }
             if (generation_ == std::numeric_limits<uint64_t>::max()) throw std::runtime_error("session generations exhausted");
-            const auto id = c_string(request.at("session_id").get<std::string>());
+            auto id = c_string(request.at("session_id").get<std::string>());
             const auto prompt = c_string(request.value("system_prompt", std::string{}));
             auto options = od_default_session_options();
             options.session_id = id.c_str();
@@ -328,8 +377,11 @@ private:
                 request, "max_new_speak_tokens_per_chunk", options.max_new_speak_tokens_per_chunk);
             options.llm_temperature = field_float(request, "llm_temperature", options.llm_temperature);
             options.tts_temperature = field_float(request, "tts_temperature", options.tts_temperature);
+            options.vision_tier = parse_tier(request.value("vision_tier", std::string("audio_only")));
+            options.vision_stride = field_int(request, "vision_stride", options.vision_stride);
             const auto result = od_session_create(bundle_, &options, &session_);
             if (result != OD_OK) { checked(op, result); return; }
+            session_id_ = std::move(id);
             ++generation_;
             checked(op, od_session_command(session_, OD_START));
         } else {
@@ -338,6 +390,15 @@ private:
                 generation->get<uint64_t>() != generation_) { reject(op, "stale session generation"); return; }
             for (const auto& [name, action] : commands_) {
                 if (op == name) { checked(op, od_session_command(session_, action)); return; }
+            }
+            if (op == "set_vision_tier") {
+                const auto tier = parse_tier(request.at("tier").get<std::string>());
+                const auto stride = field_int(request, "stride", od_default_session_options().vision_stride);
+                double ms = 0;
+                const auto result = od_session_set_vision_tier(session_, tier, stride, &ms);
+                if (result == OD_OK || result == OD_AGAIN) vision_state(ms, result == OD_AGAIN);
+                else checked(op, result);
+                return;
             }
             if (op == "ack_playback") {
                 const auto uint_field = [&](const char* key) {
@@ -398,6 +459,10 @@ private:
                 fields["text"] = std::string_view(event.text, event.text_size); break;
             case OD_UNIT_METRICS:
                 name = "unit_metrics"; fields["unit_seq"] = event.unit_seq; break;
+            case OD_VISION_STATE:
+                if (event.fault != OD_OK) reject("set_vision_tier", event.text);
+                vision_state(event.vision_transition_ms);
+                return true;
             case OD_INTERRUPTED: name = "interrupted"; break;
             case OD_FORCE_LISTEN_CHANGED:
                 name = "force_listen"; fields["enabled"] = event.force_listen != 0; break;
@@ -437,6 +502,7 @@ private:
     std::unique_ptr<ModelDirectoryAccess> model_access_;
     od_bundle* bundle_ = nullptr;
     od_session* session_ = nullptr;
+    std::string session_id_;
     uint64_t generation_ = 0;
     bool running_ = true;
 };

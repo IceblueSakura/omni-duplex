@@ -11,6 +11,7 @@ extern "C" {
 #define OD_PCM_INPUT_FRAMES 16000
 #define OD_PCM_INPUT_HZ 16000
 #define OD_PCM_OUTPUT_HZ 24000
+#define OD_MAX_IMAGE_BYTES (4u * 1024u * 1024u)
 #define OD_FORCE_LISTEN 1u
 
 typedef struct od_bundle od_bundle;
@@ -37,7 +38,12 @@ typedef struct od_bundle_options {
     const char* token2wav_device;
     od_bundle_progress_cb progress_cb;
     void* progress_user_data;
+    int32_t enable_vision; /* 0 (default) or 1 */
 } od_bundle_options;
+
+typedef enum od_vision_tier {
+    OD_VISION_AUDIO_ONLY = 0, OD_VISION_THROTTLED = 1, OD_VISION_FULL = 2
+} od_vision_tier;
 
 typedef struct od_session_options {
     size_t struct_size;
@@ -51,6 +57,8 @@ typedef struct od_session_options {
     int32_t max_new_speak_tokens_per_chunk; /* 1..32, default 26 */
     float llm_temperature;                  /* [0, 2], default 0.8 */
     float tts_temperature;                  /* [0, 2], default 0.8 */
+    od_vision_tier vision_tier;              /* default audio-only */
+    int32_t vision_stride;                  /* throttled: 2..30, default 3 */
 } od_session_options;
 
 typedef enum od_command {
@@ -61,7 +69,7 @@ typedef enum od_command {
 typedef enum od_event_kind {
     OD_SESSION_READY, OD_INPUT_CREDIT, OD_STAGE, OD_DECISION, OD_AUDIO_PCM,
     OD_INTERRUPTED, OD_SUSPENDED, OD_RESUMED, OD_CLOSED, OD_FAULTED, OD_INPUT_IDLE, OD_FORCE_LISTEN_CHANGED,
-    OD_UNIT_METRICS
+    OD_UNIT_METRICS, OD_VISION_STATE
 } od_event_kind;
 
 enum od_metric_flags {
@@ -124,7 +132,7 @@ typedef struct od_event {
     int32_t prefetch;         /* OD_INPUT_CREDIT while the prior CPU vocoder runs */
     od_stage stage;           /* OD_STAGE */
     od_decision decision;     /* OD_DECISION */
-    const char* text;         /* OD_DECISION or OD_FAULTED; read text_size bytes */
+    const char* text;         /* OD_DECISION, OD_FAULTED or OD_VISION_STATE; read text_size bytes */
     size_t text_size;
     const int16_t* pcm;       /* OD_AUDIO_PCM, owned by the session, not an inference buffer */
     size_t frames;
@@ -134,24 +142,45 @@ typedef struct od_event {
     uint64_t admitted, committed; /* OD_CLOSED */
     int32_t aborted;             /* OD_CLOSED after an explicit abort */
     int32_t force_listen;        /* OD_FORCE_LISTEN_CHANGED */
-    od_status fault;              /* OD_FAULTED: OD_ERROR or OD_QUARANTINED */
+    od_status fault;              /* OD_FAULTED or OD_VISION_STATE: status of deferred request */
     int32_t has_metrics;
     od_unit_metrics metrics;
     int32_t has_summary;          /* OD_CLOSED: fields selected by summary.present */
-    od_session_summary summary;
+    union {
+        od_session_summary summary;
+        double vision_transition_ms; /* OD_VISION_STATE; 0 if no physical change */
+    };
 } od_event;
 
-od_bundle_options od_default_bundle_options(void);
-od_session_options od_default_session_options(void);
+/* These factories return by value. Use new symbols for the extended layouts;
+ * the library still exports the original symbols for existing binaries. */
+od_bundle_options od_default_bundle_options_v2(void);
+od_session_options od_default_session_options_v2(void);
+#ifndef OMNI_DUPLEX_DEFINE_LEGACY_DEFAULTS
+static inline od_bundle_options od_default_bundle_options(void) { return od_default_bundle_options_v2(); }
+static inline od_session_options od_default_session_options(void) { return od_default_session_options_v2(); }
+#endif
 
 /* All handle operations belong to the creating thread. Bundle open and session
  * create perform synchronous preparation; commands and poll never wait for a
- * running inference job. Only one live session may lease a bundle. */
+ * running inference job. Vision transitions run synchronously at safe points.
+ * Only one live session may lease a bundle. */
 od_status od_bundle_open(const od_bundle_options*, od_bundle** out);
 od_status od_bundle_destroy(od_bundle*);
+/* Idle bundle only. Optional timing is set to wall ms on change, 0 on no-op. */
+od_status od_bundle_set_vision(od_bundle*, int32_t enabled, double* out_transition_ms);
+od_status od_bundle_vision_loaded(const od_bundle*, int32_t* out_loaded);
 od_status od_session_create(od_bundle*, const od_session_options*, od_session** out);
 od_status od_session_command(od_session*, od_command);
 od_status od_session_set_listen_prob_scale(od_session*, float scale);
+
+/* Sets effective policy and loads/unloads VPM. If Encode owns VPM, returns
+ * OD_AGAIN (accepted, timing 0); the latest valid request wins and is applied
+ * by poll at Encode retirement. OD_VISION_STATE reports its status, timing and
+ * diagnostic text on failure. Until then, vision_state reports the old state.
+ * Effective stride is 0 for audio-only, 1 for full; only throttled uses stride. */
+od_status od_session_set_vision_tier(od_session*, od_vision_tier tier, int32_t stride, double* out_transition_ms);
+od_status od_session_vision_state(const od_session*, int32_t* out_loaded, od_vision_tier* out_tier, int32_t* out_stride);
 
 /* Cumulative actually played mono frames for a live (unit_seq, epoch) from
  * OD_AUDIO_PCM. Equal updates are idempotent. Regressions, counts beyond
@@ -165,6 +194,10 @@ od_status od_session_ack_playback(od_session*, uint64_t unit_seq, uint64_t epoch
  * seq and epoch must match. A disturbance revokes unused credits. */
 od_status od_session_push(od_session*, uint64_t seq, uint64_t epoch,
                           const int16_t* pcm, size_t frames, uint32_t flags);
+/* Optional JPEG/PNG bytes, copied on admission, selected at Encode dispatch. */
+od_status od_session_push_media(od_session*, uint64_t seq, uint64_t epoch,
+                                const int16_t* pcm, size_t frames,
+                                const uint8_t* image_bytes, size_t image_size, uint32_t flags);
 
 /* Drive the controller and deliver one event, or OD_AGAIN if none is ready.
  * Event pointers remain valid until the next successful poll or destroy. */

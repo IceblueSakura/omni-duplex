@@ -2,22 +2,31 @@ import CoreFoundation
 import Foundation
 
 extension ResidentHelperHost {
+    public enum VisionTier: String, Sendable, Equatable {
+        case audioOnly = "audio_only"
+        case throttled
+        case full
+    }
+
     public struct BundleLoadOptions: Sendable, Equatable {
         public var nCtx: Int32?
         public var nGpuLayers: Int32?
         public var nThreads: Int32?
         public var token2wavDevice: String?
+        public var enableVision: Bool
 
         public init(
             nCtx: Int32? = nil,
             nGpuLayers: Int32? = nil,
             nThreads: Int32? = nil,
-            token2wavDevice: String? = nil
+            token2wavDevice: String? = nil,
+            enableVision: Bool = false
         ) {
             self.nCtx = nCtx
             self.nGpuLayers = nGpuLayers
             self.nThreads = nThreads
             self.token2wavDevice = token2wavDevice
+            self.enableVision = enableVision
         }
     }
 
@@ -32,6 +41,8 @@ extension ResidentHelperHost {
         public var maxNewSpeakTokensPerChunk: Int32?
         public var llmTemperature: Double?
         public var ttsTemperature: Double?
+        public var visionTier: VisionTier?
+        public var visionStride: Int?
 
         public init(
             sessionId: String,
@@ -43,7 +54,9 @@ extension ResidentHelperHost {
             listenProbScale: Double? = nil,
             maxNewSpeakTokensPerChunk: Int32? = nil,
             llmTemperature: Double? = nil,
-            ttsTemperature: Double? = nil
+            ttsTemperature: Double? = nil,
+            visionTier: VisionTier? = nil,
+            visionStride: Int? = nil
         ) {
             self.sessionId = sessionId
             self.systemPrompt = systemPrompt
@@ -55,6 +68,8 @@ extension ResidentHelperHost {
             self.maxNewSpeakTokensPerChunk = maxNewSpeakTokensPerChunk
             self.llmTemperature = llmTemperature
             self.ttsTemperature = ttsTemperature
+            self.visionTier = visionTier
+            self.visionStride = visionStride
         }
     }
 
@@ -152,7 +167,14 @@ extension ResidentHelperHost {
         case bundleLoading(stage: String, progress: Double?)
         case bundleReady(footprintBytes: UInt64?)
         case bundleUnloaded(footprintBytes: UInt64?)
-        case status(bundleLoaded: Bool, sessionActive: Bool, generation: UInt64, footprintBytes: UInt64?)
+        case status(
+            bundleLoaded: Bool, sessionActive: Bool, generation: UInt64, footprintBytes: UInt64?,
+            visionLoaded: Bool? = nil, visionTier: VisionTier? = nil, visionStride: Int? = nil
+        )
+        case visionState(
+            generation: UInt64?, sessionId: String?, visionLoaded: Bool, tier: VisionTier?, stride: Int?,
+            msTransition: Double?, footprintBytes: UInt64?, pending: Bool = false
+        )
         case sessionReady(generation: UInt64, sessionId: String, epoch: UInt64, kv: KvTelemetry?, footprintBytes: UInt64?)
         case inputCredit(generation: UInt64, sessionId: String, epoch: UInt64, nextUnitSeq: UInt64, prefetch: Bool)
         case inputIdle(generation: UInt64, sessionId: String, epoch: UInt64, nextUnitSeq: UInt64)
@@ -202,7 +224,20 @@ extension ResidentHelperHost {
             case "status":
                 guard let loaded = jsonBool(dict["bundle_loaded"]), let active = jsonBool(dict["session_active"]),
                       let gen = jsonUInt64(dict["generation"]) else { return nil }
-                return .status(bundleLoaded: loaded, sessionActive: active, generation: gen, footprintBytes: footprint)
+                return .status(
+                    bundleLoaded: loaded, sessionActive: active, generation: gen, footprintBytes: footprint,
+                    visionLoaded: jsonBool(dict["vision_loaded"]),
+                    visionTier: (dict["vision_tier"] as? String).flatMap(VisionTier.init(rawValue:)),
+                    visionStride: jsonInt(dict["vision_stride"])
+                )
+            case "vision_state":
+                guard let loaded = jsonBool(dict["vision_loaded"]) else { return nil }
+                return .visionState(
+                    generation: jsonUInt64(dict["generation"]), sessionId: dict["session_id"] as? String,
+                    visionLoaded: loaded, tier: (dict["tier"] as? String).flatMap(VisionTier.init(rawValue:)),
+                    stride: jsonInt(dict["stride"]), msTransition: jsonDouble(dict["ms_transition"]),
+                    footprintBytes: footprint, pending: jsonBool(dict["pending"]) ?? false
+                )
             case "session_ready":
                 guard let gen = jsonUInt64(dict["generation"]),
                       let sid = dict["session_id"] as? String,
@@ -344,6 +379,12 @@ extension ResidentHelperHost {
 
     public func unloadBundle() throws { try send("unload_bundle") }
     public func getStatus() throws { try send("get_status") }
+    public func setVision(enabled: Bool) throws { try send("set_vision", fields: ["enabled": enabled]) }
+    public func setVisionTier(_ tier: VisionTier, stride: Int? = nil) throws {
+        var fields: [String: Any] = ["tier": tier.rawValue]
+        if let stride { fields["stride"] = stride }
+        try send("set_vision_tier", fields: fields)
+    }
 
     public func createSession(_ options: SessionOptions) throws {
         var fields: [String: Any] = ["session_id": options.sessionId]
@@ -356,6 +397,8 @@ extension ResidentHelperHost {
         if let v = options.maxNewSpeakTokensPerChunk { fields["max_new_speak_tokens_per_chunk"] = Int(v) }
         if let v = options.llmTemperature { fields["llm_temperature"] = v }
         if let v = options.ttsTemperature { fields["tts_temperature"] = v }
+        if let v = options.visionTier { fields["vision_tier"] = v.rawValue }
+        if let v = options.visionStride { fields["vision_stride"] = v }
         try send("create_session", fields: fields)
     }
 
@@ -394,6 +437,7 @@ private func applyBundleOptions(_ options: ResidentHelperHost.BundleLoadOptions,
     if let v = options.nGpuLayers { fields["n_gpu_layers"] = Int(v) }
     if let v = options.nThreads { fields["n_threads"] = Int(v) }
     if let v = options.token2wavDevice { fields["token2wav_device"] = v }
+    if options.enableVision { fields["enable_vision"] = true }
 }
 
 private func jsonBool(_ value: Any?) -> Bool? {

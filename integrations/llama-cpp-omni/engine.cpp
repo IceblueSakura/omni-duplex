@@ -52,10 +52,23 @@ void append_media_embeddings(std::vector<float>& rows, const TokenEmbCache& cach
     rows.insert(rows.end(), input.embedding.begin(), input.embedding.end());
 }
 
+template<class EncodeImage>
+void encode_overview(omni_context* ctx, Encoded& encoded, EncodeImage&& encode) {
+    if (!ctx->ctx_vision) throw std::invalid_argument("image input requires a loaded VPM");
+    const auto start = Clock::now();
+    std::vector<std::vector<float>> chunks;
+    if (!encode(ctx->ctx_vision, chunks) || chunks.size() != 1 || chunks.front().empty()) {
+        throw std::runtime_error("VPM failed to encode image overview");
+    }
+    encoded.overview = std::move(chunks.front());
+    encoded.ms_vpm = elapsed_ms(start);
+}
+
 } // namespace
 
 struct ModelBundle::Impl {
     std::unique_ptr<omni_context, FreeContext> context;
+    std::string vision_model_path;
     std::string prompt_cache;
     std::unique_ptr<audition_audio_f32, decltype(&audition_audio_f32_free)> voice{nullptr, audition_audio_f32_free};
     std::vector<float> voice_embedding;
@@ -69,6 +82,13 @@ struct ModelBundle::Impl {
     int threads;
     std::atomic_bool leased{false};
     bool t2w_needs_prompt = false;
+
+    bool set_vision_loaded(bool enabled) {
+        if ((context->ctx_vision != nullptr) == enabled) return false;
+        if (enabled) load_native_vision(context.get(), vision_model_path);
+        else unload_native_vision(context.get());
+        return true;
+    }
 };
 
 ModelBundle::ModelBundle(const BundleConfig& config) : ModelBundle(config, {}) {}
@@ -78,6 +98,7 @@ ModelBundle::ModelBundle(const BundleConfig& config, const BundleProgress& progr
         throw std::invalid_argument("n_ctx and n_threads must be positive");
     }
     impl_->threads = config.n_threads;
+    impl_->vision_model_path = config.vision_model;
     impl_->context.reset(load_native_bundle(config, progress));
     auto* ctx = impl_->context.get();
     if (!ctx || !ctx->ctx_tts_llama || !ctx->token2wav_initialized || ctx->use_python_token2wav) {
@@ -88,17 +109,10 @@ ModelBundle::ModelBundle(const BundleConfig& config, const BundleProgress& progr
         throw std::runtime_error("LLM is missing required duplex Listen or turn/unit-end token");
     }
     impl_->prompt_cache = (std::filesystem::path(ctx->token2wav_model_dir) / "prompt_cache.gguf").string();
-    if (!config.vision_model.empty()) {
-        if (!ctx->ctx_vision) throw std::runtime_error("native VPM initialization failed");
-        if (vision_n_mmproj_embd(ctx->ctx_vision) != llama_model_n_embd(llama_get_model(ctx->ctx_llama)))
-            throw std::runtime_error("VPM projection width does not match the LLM");
-        vision_set_max_slice_nums(ctx->ctx_vision, 1); // one overview, no tiled high-resolution slices
-    }
-
     if (audition_n_mmproj_embd(ctx->ctx_audio) != llama_model_n_embd(llama_get_model(ctx->ctx_llama))) {
         throw std::runtime_error("APM projection width does not match the LLM");
     }
-    progress.report(BundleProgress::Stage::WarmingUp, !config.vision_model.empty());
+    progress.report(BundleProgress::Stage::WarmingUp, config.enable_vision);
     audition_audio_u8 wav;
     audition_audio_f32* mel = nullptr;
     const bool ok = audition_read_binary_file(config.voice.c_str(), &wav.buf) &&
@@ -128,6 +142,19 @@ ModelBundle::ModelBundle(const BundleConfig& config, const BundleProgress& progr
 }
 
 ModelBundle::~ModelBundle() = default;
+
+bool ModelBundle::set_vision_loaded(bool enabled) {
+    if (impl_->leased.exchange(true, std::memory_order_acquire)) {
+        throw std::logic_error("ModelBundle already has an active DuplexSession");
+    }
+    struct ReleaseLease {
+        std::atomic_bool& leased;
+        ~ReleaseLease() { leased.store(false, std::memory_order_release); }
+    } release{impl_->leased};
+    return impl_->set_vision_loaded(enabled);
+}
+
+bool ModelBundle::vision_loaded() const { return impl_->context->ctx_vision != nullptr; }
 
 struct DuplexSession::Impl {
     struct ReplayUnit {
@@ -308,19 +335,14 @@ Encoded DuplexSession::encode(const FileUnit& input) {
     auto* audio_embed = omni_audio_embed_make_with_filename(ctx->ctx_audio, threads, input.wav);
     auto encoded = take_embedding(ctx, audio_embed, elapsed_ms(apm_start));
     if (!input.image.empty()) {
-        if (!ctx->ctx_vision) throw std::invalid_argument("image input requires a loaded VPM");
-        const auto vpm_start = Clock::now();
-        std::vector<std::vector<float>> chunks;
-        if (!omni_image_embed_make_chunks_with_filename(ctx->ctx_vision, threads, input.image, chunks) ||
-            chunks.size() != 1 || chunks.front().empty())
-            throw std::runtime_error("VPM failed to encode image overview: " + input.image);
-        encoded.overview = std::move(chunks.front());
-        encoded.ms_vpm = elapsed_ms(vpm_start);
+        encode_overview(ctx, encoded, [&](auto* vision, auto& chunks) {
+            return omni_image_embed_make_chunks_with_filename(vision, threads, input.image, chunks);
+        });
     }
     return encoded;
 }
 
-Encoded DuplexSession::encode(const std::vector<std::int16_t>& input) {
+Encoded DuplexSession::encode(const std::vector<std::int16_t>& input, const std::vector<std::uint8_t>& image_bytes) {
     auto* ctx = impl_->context();
     audition_audio_u8 wav;
     auto& bytes = wav.buf;
@@ -335,9 +357,19 @@ Encoded DuplexSession::encode(const std::vector<std::int16_t>& input) {
     tag("data"); le(size, 4);
     for (const auto sample : input) le(static_cast<std::uint16_t>(sample), 2);
     const auto apm_start = Clock::now();
-    return take_embedding(ctx, omni_audio_embed_make_with_bytes(ctx->ctx_audio, impl_->bundle->threads, &wav),
-                          elapsed_ms(apm_start));
+    const auto threads = impl_->bundle->threads;
+    auto* audio_embed = omni_audio_embed_make_with_bytes(ctx->ctx_audio, threads, &wav);
+    auto encoded = take_embedding(ctx, audio_embed, elapsed_ms(apm_start));
+    if (!image_bytes.empty()) {
+        encode_overview(ctx, encoded, [&](auto* vision, auto& chunks) {
+            return omni_image_embed_make_chunks_with_bytes(vision, threads, image_bytes.data(), image_bytes.size(), chunks);
+        });
+    }
+    return encoded;
 }
+
+bool DuplexSession::set_vision_loaded(bool enabled) { return impl_->bundle->set_vision_loaded(enabled); }
+bool DuplexSession::vision_loaded() const { return impl_->context()->ctx_vision != nullptr; }
 
 void DuplexSession::set_listen_prob_scale(float scale) {
     if (!(scale >= 0 && scale <= max_listen_prob_scale)) throw std::invalid_argument("invalid listen_prob_scale");

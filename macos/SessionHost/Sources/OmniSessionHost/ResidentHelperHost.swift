@@ -100,6 +100,7 @@ import Foundation
         switch (op, c.phase) {
         case ("get_status", _) where c.phase != .stopping: next = nil
         case ("load_bundle", .idle) where !c.loaded: next = .loading
+        case ("set_vision", .idle) where c.loaded: next = nil
         case ("unload_bundle", .idle) where c.loaded: next = .unloading
         case ("create_session", .idle) where c.loaded: next = .creating
         case ("shutdown", .idle): next = .stopping
@@ -107,15 +108,18 @@ import Foundation
         case ("resume", .suspended): next = .resuming
         case ("finish", .active), ("finish", .suspended), ("abort", .active), ("abort", .suspended): next = .closing
         case ("ack_playback", .active), ("ack_playback", .pausing), ("ack_playback", .suspended): next = nil
+        case ("set_vision_tier", .active), ("set_vision_tier", .pausing), ("set_vision_tier", .suspended): next = nil
         case ("interrupt", .active), ("force_listen_on", .active), ("force_listen_off", .active),
              ("update_runtime_params", .active): next = .active
         default: throw Failure.invalidState
         }
-        if next != nil || op == "ack_playback", let generation = c.generation { body["generation"] = generation }
+        if next != nil || op == "ack_playback" || op == "set_vision_tier", let generation = c.generation {
+            body["generation"] = generation
+        }
         let payload = try JSONSerialization.data(withJSONObject: body)
         guard payload.count <= 65536 else { throw Failure.invalidFrame }
         enqueue(c, type: 1, payload: payload)
-        guard let next else { return } // status and playback ack leave phase, credit and deadline alone
+        guard let next else { return } // Non-lifecycle controls leave phase, credit and deadline alone.
         c.phase = next
         switch next {
         case .loading, .creating, .unloading, .resuming, .stopping: arm(c, "command_timeout")
@@ -125,8 +129,12 @@ import Foundation
     }
 
     public func pushPCM(_ pcm16le: Data, forceListen: Bool = false) throws {
+        try pushMedia(pcm16le: pcm16le, forceListen: forceListen)
+    }
+
+    public func pushMedia(pcm16le: Data, imageBytes: Data? = nil, forceListen: Bool = false) throws {
         let c = try writable()
-        guard pcm16le.count == 32000 else { throw Failure.invalidFrame }
+        guard pcm16le.count == 32000, (imageBytes?.count ?? 0) <= 4 * 1024 * 1024 else { throw Failure.invalidFrame }
         guard c.phase == .active, let generation = c.generation, let credit = c.credit else { throw Failure.missingCredit }
         var data = Data()
         Self.append(generation, to: &data)
@@ -134,6 +142,7 @@ import Foundation
         Self.append(credit.epoch, to: &data)
         Self.append(UInt32(forceListen ? 1 : 0), to: &data)
         data.append(pcm16le)
+        if let imageBytes { data.append(imageBytes) }
         enqueue(c, type: 2, payload: data)
         c.credit = nil
         arm(c, "operation_timeout")
@@ -263,7 +272,7 @@ import Foundation
             else { c.phase = .idle; c.generation = nil; c.credit = nil; c.deadline?.cancel() }
         case "rejected":
             if [.loading, .unloading, .creating].contains(c.phase) { c.phase = .idle; c.deadline?.cancel() }
-        case "runtime_params", "force_listen", "unit_metrics", "status", "playback_acked": break
+        case "runtime_params", "force_listen", "unit_metrics", "status", "playback_acked", "vision_state": break
         case "bye" where c.phase == .stopping: c.bye = true
         default: force(c, "unexpected_helper_event"); return
         }

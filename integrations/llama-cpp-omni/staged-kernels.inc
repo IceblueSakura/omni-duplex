@@ -1,6 +1,14 @@
 // Appended to the pinned source overlay to reach private synchronous kernels.
 #include "vocoder_start.hpp"
 
+bool omni_image_embed_make_chunks_with_bytes(vision_ctx* ctx, int n_threads, const std::uint8_t* bytes,
+                                             std::size_t size, std::vector<std::vector<float>>& chunks) {
+    const std::unique_ptr<vision_image_u8, decltype(&vision_image_u8_free)> image(
+        vision_image_u8_init(), vision_image_u8_free);
+    return vision_image_load_from_bytes(bytes, size, image.get()) &&
+           encode_image_with_vision_chunks(ctx, n_threads, image.get(), chunks);
+}
+
 omni_context* omni_init(common_params* params, int media_type, bool use_tts, std::string tts_bin_dir,
                         int tts_gpu_layers, const std::string& token2wav_device, bool duplex_mode,
                         llama_model* existing_model, llama_context* existing_ctx, const std::string& base_output_dir) {
@@ -25,6 +33,20 @@ thread_local std::atomic_bool* cpu_vocoder_active = nullptr;
 thread_local Token2WavTimings* t2w_timings = nullptr;
 
 namespace {
+void configure_vision(omni_context* ctx, vision_ctx* vision) {
+    if (!vision) throw std::runtime_error("native VPM initialization failed; see upstream log");
+    if (vision_n_mmproj_embd(vision) != llama_model_n_embd(llama_get_model(ctx->ctx_llama))) {
+        throw std::runtime_error("VPM projection width does not match the LLM");
+    }
+    vision_set_max_slice_nums(vision, 1); // one overview, no tiled slices
+}
+
+void require_vision_model(const std::string& path) {
+    if (!std::filesystem::is_regular_file(path)) {
+        throw std::runtime_error("VPM model file not found: " + path);
+    }
+}
+
 void apply_llm_temperature(omni_context* ctx, float temp) {
     if (ctx->params->sampling.temp == temp) {
         common_sampler_reset(ctx->ctx_sampler);
@@ -39,19 +61,20 @@ void apply_llm_temperature(omni_context* ctx, float temp) {
 } // namespace
 
 omni_context* load_native_bundle(const BundleConfig& config, const BundleProgress& progress) {
+    if (config.enable_vision) require_vision_model(config.vision_model);
     static std::once_flag init;
     std::call_once(init, common_init);
     auto params = std::make_unique<common_params>();
     params->model.path = config.model;
     params->apm_model = config.audio_model;
-    params->vpm_model = config.vision_model;
+    if (config.enable_vision) params->vpm_model = config.vision_model;
     params->tts_model = config.tts_model;
     params->n_ctx = config.n_ctx;
     params->n_predict = max_decode_steps;
     params->n_gpu_layers = config.gpu_layers;
     params->sampling.seed = 42;
     params->cpuparams.n_threads = config.n_threads;
-    auto* ctx = omni_init_staged(params.get(), config.vision_model.empty() ? 1 : 2, /*use_tts=*/true,
+    auto* ctx = omni_init_staged(params.get(), config.enable_vision ? 2 : 1, /*use_tts=*/true,
                                  std::filesystem::path(config.tts_model).parent_path().string(),
                                  /*tts_gpu_layers=*/-1, config.vocoder_device, /*duplex_mode=*/true,
                                  nullptr, nullptr, "", progress);
@@ -62,12 +85,27 @@ omni_context* load_native_bundle(const BundleConfig& config, const BundleProgres
     // Both LLM and TTS return their owned output directly.
     delete std::exchange(ctx->tts_thread_info, nullptr);
     delete std::exchange(ctx->t2w_thread_info, nullptr);
-    return ctx;
+    std::unique_ptr<omni_context, decltype(&free_native_bundle)> guard(ctx, free_native_bundle);
+    if (config.enable_vision) configure_vision(ctx, ctx->ctx_vision);
+    return guard.release();
 }
 
 void free_native_bundle(omni_context* ctx) {
     std::unique_ptr<common_params> params(ctx->params);
     omni_free(ctx);
+}
+
+void load_native_vision(omni_context* ctx, const std::string& model_path) {
+    require_vision_model(model_path);
+    std::unique_ptr<vision_ctx, decltype(&vision_free)> vision(
+        vision_init(model_path.c_str(), vision_context_params{true, GGML_LOG_LEVEL_INFO, nullptr}), vision_free);
+    configure_vision(ctx, vision.get());
+    ctx->ctx_vision = vision.release();
+}
+
+void unload_native_vision(omni_context* ctx) noexcept {
+    vision_free(ctx->ctx_vision);
+    ctx->ctx_vision = nullptr;
 }
 
 void clear_native_session(omni_context* ctx) {

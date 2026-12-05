@@ -18,6 +18,8 @@ bool audition_read_binary_file(const char*, std::vector<std::uint8_t>*);
 omni_embed* omni_audio_embed_make_with_bytes(audition_ctx*, int, audition_audio_u8*);
 bool omni_image_embed_make_chunks_with_filename(vision_ctx*, int, std::string,
                                                 std::vector<std::vector<float>>&);
+bool omni_image_embed_make_chunks_with_bytes(vision_ctx*, int, const std::uint8_t*, std::size_t,
+                                             std::vector<std::vector<float>>&);
 
 namespace omni::staged {
 
@@ -56,6 +58,8 @@ struct TokenEmbCache {
 // llama work before reporting completion to Runtime.
 omni_context* load_native_bundle(const BundleConfig&, const BundleProgress&);
 void free_native_bundle(omni_context*);
+void load_native_vision(omni_context*, const std::string& model_path);
+void unload_native_vision(omni_context*) noexcept;
 void clear_native_session(omni_context*);
 void configure_native_session(omni_context*, const SessionConfig&);
 bool apm_save_kv_snapshot(audition_ctx*, int ref_tokens, ApmKvSnapshot& out);

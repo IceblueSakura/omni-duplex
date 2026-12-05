@@ -1,3 +1,4 @@
+#define OMNI_DUPLEX_DEFINE_LEGACY_DEFAULTS
 #include "omni/duplex.h"
 
 #include "model-files.hpp"
@@ -6,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <limits>
 #include <unordered_map>
@@ -18,6 +20,62 @@ using Clock = std::chrono::steady_clock;
 
 double elapsed_ms(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+template<class F> double time_transition(F&& change) {
+    const auto start = Clock::now();
+    return change() ? elapsed_ms(start) : 0.0;
+}
+
+int effective_stride(od_vision_tier tier, int stride) {
+    switch (tier) {
+        case OD_VISION_AUDIO_ONLY: return 0;
+        case OD_VISION_FULL: return 1;
+        case OD_VISION_THROTTLED:
+            if (stride >= 2 && stride <= 30) return stride;
+            throw std::invalid_argument("throttled vision stride must be 2..30");
+    }
+    throw std::invalid_argument("unknown vision tier");
+}
+
+// Keep the original return-by-value ABI in addition to accepting previously
+// compiled callers' option prefixes. New callers use the v2 factory symbols.
+struct BundleOptionsV1 {
+    size_t struct_size;
+    const char *model_path, *reference_audio_path;
+    int32_t n_ctx, n_gpu_layers, n_threads;
+    const char* token2wav_device;
+    od_bundle_progress_cb progress_cb;
+    void* progress_user_data;
+};
+
+struct SessionOptionsV1 {
+    size_t struct_size;
+    const char *session_id, *system_prompt;
+    int32_t startup_listen, kv_high_water, kv_low_water, overlap_encode;
+    float listen_prob_scale;
+    int32_t max_new_speak_tokens_per_chunk;
+    float llm_temperature, tts_temperature;
+};
+
+constexpr auto bundle_v1_size = sizeof(BundleOptionsV1);
+constexpr auto session_v1_size = sizeof(SessionOptionsV1);
+static_assert(bundle_v1_size == offsetof(od_bundle_options, enable_vision));
+static_assert(session_v1_size == offsetof(od_session_options, vision_tier));
+
+template<class V1, class Current> V1 legacy_defaults(Current current) {
+    V1 legacy;
+    current.struct_size = sizeof legacy;
+    std::memcpy(&legacy, &current, sizeof legacy);
+    return legacy;
+}
+
+template<size_t V1Size, class Options> Options copy_options(const Options* input, Options defaults) {
+    size_t size = 0;
+    if (input) std::memcpy(&size, input, sizeof size);
+    if (size != V1Size && size != sizeof(Options)) throw std::invalid_argument("invalid options struct_size");
+    std::memcpy(&defaults, input, size);
+    return defaults;
 }
 
 // Sorted nonempty samples. Compute ceil(n * percentile / 100) without overflow.
@@ -88,6 +146,7 @@ struct od_session {
     std::deque<OwnedEvent> pending;
     OwnedEvent delivered;
     std::optional<std::pair<Id, Epoch>> credit;
+    std::optional<int> pending_vision_stride;
     bool credit_prefetch = false;
     bool finishing = false;
     bool aborted = false;
@@ -105,11 +164,13 @@ struct od_session {
     };
     std::unordered_map<Id, UnitTrace> traces;
 
-    od_session(ModelBundle& bundle, std::string identity, const SessionConfig& config, bool overlap)
+    od_session(ModelBundle& bundle, std::string identity, const SessionConfig& config, bool overlap, int vision_stride)
         : id(std::move(identity)), overlap_encode(overlap),
           runtime(Config{.input_capacity = 1, .max_jobs = overlap ? 2u : 1u, .allow_faults = true, .rolling = true}),
           backend(std::make_unique<LlamaBackend>(runtime.runtime_id(), memory_input,
-              std::numeric_limits<Id>::max(), bundle, config, overlap)) {}
+              std::numeric_limits<Id>::max(), bundle, config, overlap)) {
+        backend->set_vision_stride(vision_stride);
+    }
 
     OwnedEvent& emit(od_event_kind kind, Epoch epoch, Id seq = 0) {
         auto& item = pending.emplace_back();
@@ -206,12 +267,23 @@ struct od_session {
         const auto stage = completion.token.job.stage;
         const auto state = runtime.snapshot().state;
         if (stage == Stage::Encode) {
+            // poll_completion joined the worker and apply retired its token.
+            // Publish the physical result before advance can dispatch another Encode.
+            if (const auto stride = std::exchange(pending_vision_stride, std::nullopt)) {
+                auto& change = emit(OD_VISION_STATE, state.epoch);
+                change.value.vision_transition_ms = 0;
+                change.value.fault = protect([&] {
+                    change.value.vision_transition_ms = time_transition([&] { return backend->set_vision_stride(*stride); });
+                    return OD_OK;
+                });
+                if (change.value.fault != OD_OK) change.text = last_error;
+            }
             if (!backend->encoded()) return;
             const auto& enc = *backend->encoded();
             auto& trace = traces.at(id);
             trace.metrics.present |= OD_METRIC_APM;
             trace.metrics.ms_apm = enc.ms_apm;
-            if (enc.ms_vpm) {
+            if (enc.ms_vpm && *enc.ms_vpm > 0) {
                 trace.metrics.present |= OD_METRIC_VPM;
                 trace.metrics.ms_vpm = *enc.ms_vpm;
             }
@@ -464,11 +536,17 @@ struct od_session {
 };
 
 extern "C" {
-od_bundle_options od_default_bundle_options(void) {
-    return {sizeof(od_bundle_options), nullptr, nullptr, 4096, 99, 4, "gpu:0", nullptr, nullptr};
+od_bundle_options od_default_bundle_options_v2(void) {
+    return {sizeof(od_bundle_options), nullptr, nullptr, 4096, 99, 4, "gpu:0", nullptr, nullptr, 0};
 }
-od_session_options od_default_session_options(void) {
-    return {sizeof(od_session_options), nullptr, nullptr, 3, 0, 0, 1, 1.0f, 26, 0.8f, 0.8f};
+od_session_options od_default_session_options_v2(void) {
+    return {sizeof(od_session_options), nullptr, nullptr, 3, 0, 0, 1, 1.0f, 26, 0.8f, 0.8f, OD_VISION_AUDIO_ONLY, 3};
+}
+BundleOptionsV1 od_default_bundle_options(void) {
+    return legacy_defaults<BundleOptionsV1>(od_default_bundle_options_v2());
+}
+SessionOptionsV1 od_default_session_options(void) {
+    return legacy_defaults<SessionOptionsV1>(od_default_session_options_v2());
 }
 const char* od_last_error(void) { return last_error; }
 
@@ -476,21 +554,21 @@ od_status od_bundle_open(const od_bundle_options* options, od_bundle** out) {
     return protect([&] {
         if (!out) return fail(OD_INVALID_ARGUMENT, "null bundle output");
         *out = nullptr;
-        if (!options || options->struct_size != sizeof(*options) || !options->model_path ||
-            !options->reference_audio_path || !options->token2wav_device || options->n_ctx <= 0 ||
-            options->n_threads <= 0 || options->n_gpu_layers < 0) {
+        const auto opts = copy_options<bundle_v1_size>(options, od_default_bundle_options_v2());
+        if (!opts.model_path || !opts.reference_audio_path || !opts.token2wav_device || opts.n_ctx <= 0 ||
+            opts.n_threads <= 0 || opts.n_gpu_layers < 0 || (opts.enable_vision != 0 && opts.enable_vision != 1)) {
             return fail(OD_INVALID_ARGUMENT, "invalid bundle options");
         }
-        const BundleProgress progress{options->progress_cb, options->progress_user_data};
+        const BundleProgress progress{opts.progress_cb, opts.progress_user_data};
         progress.report(BundleProgress::Stage::Validating);
-        const auto device = std::string_view(options->token2wav_device);
+        const auto device = std::string_view(opts.token2wav_device);
         if (device != "gpu:0" && device != "cpu") return fail(OD_INVALID_ARGUMENT, "unknown Token2Mel device");
-        const std::filesystem::path model(options->model_path), voice(options->reference_audio_path);
+        const std::filesystem::path model(opts.model_path), voice(opts.reference_audio_path);
         if (!model.is_absolute() || !voice.is_absolute()) return fail(OD_INVALID_ARGUMENT, "model and voice paths must be absolute");
-        auto config = bundle_files(model, voice, /*vision*/ false);
-        config.n_ctx = options->n_ctx;
-        config.gpu_layers = options->n_gpu_layers;
-        config.n_threads = options->n_threads;
+        auto config = bundle_files(model, voice, opts.enable_vision != 0);
+        config.n_ctx = opts.n_ctx;
+        config.gpu_layers = opts.n_gpu_layers;
+        config.n_threads = opts.n_threads;
         config.vocoder_device = device;
         *out = new od_bundle(config, progress);
         return OD_OK;
@@ -501,24 +579,44 @@ od_status od_bundle_destroy(od_bundle* bundle) {
     return owned(bundle, [&] { delete bundle; return OD_OK; });
 }
 
+od_status od_bundle_set_vision(od_bundle* bundle, int32_t enabled, double* out_transition_ms) {
+    return owned(bundle, [&] {
+        if (enabled != 0 && enabled != 1) return fail(OD_INVALID_ARGUMENT, "enabled must be 0 or 1");
+        double ms;
+        try { ms = time_transition([&] { return bundle->weights.set_vision_loaded(enabled != 0); }); }
+        catch (const std::logic_error& error) { return fail(OD_BLOCKED, error.what()); }
+        if (out_transition_ms) *out_transition_ms = ms;
+        return OD_OK;
+    });
+}
+
+od_status od_bundle_vision_loaded(const od_bundle* bundle, int32_t* out_loaded) {
+    return owned(bundle, [&] {
+        if (!out_loaded) return fail(OD_INVALID_ARGUMENT, "null vision output");
+        *out_loaded = bundle->weights.vision_loaded();
+        return OD_OK;
+    });
+}
+
 od_status od_session_create(od_bundle* bundle, const od_session_options* options, od_session** out) {
     return owned(bundle, [&] {
         if (!out) return fail(OD_INVALID_ARGUMENT, "null session output");
         *out = nullptr;
-        if (!options || options->struct_size != sizeof(*options) || !options->session_id ||
-            !*options->session_id || std::string_view(options->session_id).size() > 64 ||
-            (options->overlap_encode != 0 && options->overlap_encode != 1)) {
+        const auto opts = copy_options<session_v1_size>(options, od_default_session_options_v2());
+        if (!opts.session_id || !*opts.session_id || std::string_view(opts.session_id).size() > 64 ||
+            (opts.overlap_encode != 0 && opts.overlap_encode != 1)) {
             return fail(OD_INVALID_ARGUMENT, "invalid session options");
         }
         SessionConfig config;
-        if (options->system_prompt) config.system_prompt = options->system_prompt;
-        config.startup_listen = options->startup_listen;
-        config.sliding_window = SlidingWindow{options->kv_high_water, options->kv_low_water};
-        config.listen_prob_scale = options->listen_prob_scale;
-        config.max_new_speak_tokens_per_chunk = options->max_new_speak_tokens_per_chunk;
-        config.llm_temperature = options->llm_temperature;
-        config.tts_temperature = options->tts_temperature;
-        try { *out = new od_session(bundle->weights, options->session_id, config, options->overlap_encode != 0); }
+        if (opts.system_prompt) config.system_prompt = opts.system_prompt;
+        config.startup_listen = opts.startup_listen;
+        config.sliding_window = SlidingWindow{opts.kv_high_water, opts.kv_low_water};
+        config.listen_prob_scale = opts.listen_prob_scale;
+        config.max_new_speak_tokens_per_chunk = opts.max_new_speak_tokens_per_chunk;
+        config.llm_temperature = opts.llm_temperature;
+        config.tts_temperature = opts.tts_temperature;
+        const auto stride = effective_stride(opts.vision_tier, opts.vision_stride);
+        try { *out = new od_session(bundle->weights, opts.session_id, config, opts.overlap_encode != 0, stride); }
         catch (const std::invalid_argument&) { throw; }
         catch (const std::logic_error& e) { return fail(OD_BLOCKED, e.what()); }
         return OD_OK;
@@ -539,19 +637,58 @@ od_status od_session_set_listen_prob_scale(od_session* session, float scale) {
     });
 }
 
+od_status od_session_set_vision_tier(od_session* session, od_vision_tier tier, int32_t stride, double* out_transition_ms) {
+    return owned(session, [&] {
+        if (session->quarantined) return OD_QUARANTINED;
+        const auto effective = effective_stride(tier, stride);
+        if (!session->backend || session->finishing) return fail(OD_BLOCKED, "vision tier unavailable after session close begins");
+        if (session->backend->encode_pending()) {
+            session->pending_vision_stride = effective;
+            if (out_transition_ms) *out_transition_ms = 0;
+            return OD_AGAIN;
+        }
+        const auto ms = time_transition([&] { return session->backend->set_vision_stride(effective); });
+        if (out_transition_ms) *out_transition_ms = ms;
+        return OD_OK;
+    });
+}
+
+od_status od_session_vision_state(const od_session* session, int32_t* out_loaded, od_vision_tier* out_tier, int32_t* out_stride) {
+    return owned(session, [&] {
+        if (!out_loaded || !out_tier || !out_stride) return fail(OD_INVALID_ARGUMENT, "null vision output");
+        if (session->quarantined) return OD_QUARANTINED;
+        if (!session->backend) return fail(OD_BLOCKED, "no live session");
+        *out_stride = session->backend->vision_stride();
+        *out_tier = *out_stride == 0 ? OD_VISION_AUDIO_ONLY : *out_stride == 1 ? OD_VISION_FULL : OD_VISION_THROTTLED;
+        *out_loaded = session->backend->vision_loaded();
+        return OD_OK;
+    });
+}
+
 od_status od_session_push(od_session* session, uint64_t seq, uint64_t epoch,
                           const int16_t* pcm, size_t frames, uint32_t flags) {
+    return od_session_push_media(session, seq, epoch, pcm, frames, nullptr, 0, flags);
+}
+
+od_status od_session_push_media(od_session* session, uint64_t seq, uint64_t epoch,
+                                const int16_t* pcm, size_t frames,
+                                const uint8_t* image_bytes, size_t image_size, uint32_t flags) {
     return owned(session, [&] {
         if (session->quarantined) return OD_QUARANTINED;
         if (!pcm || frames != OD_PCM_INPUT_FRAMES || (flags & ~OD_FORCE_LISTEN)) {
             return fail(OD_INVALID_ARGUMENT, "expected one PCM16 unit and supported flags");
         }
+        if (image_size > OD_MAX_IMAGE_BYTES || (!image_bytes && image_size != 0)) {
+            return fail(OD_INVALID_ARGUMENT, "expected at most 4 MiB of image bytes");
+        }
         if (session->credit != std::pair{seq, epoch}) return fail(OD_BLOCKED, "missing or stale input credit");
         const auto admitted_at = Clock::now();
         std::vector<int16_t> owned_pcm(pcm, pcm + frames);
+        std::vector<uint8_t> owned_image;
+        if (image_size) owned_image.assign(image_bytes, image_bytes + image_size);
         return session->execute([&] {
             session->traces[seq] = {.started_at = admitted_at, .epoch = 0};
-            session->backend->capture(std::move(owned_pcm), {.force_listen = (flags & OD_FORCE_LISTEN) != 0});
+            session->backend->capture(std::move(owned_pcm), {.force_listen = (flags & OD_FORCE_LISTEN) != 0}, std::move(owned_image));
             session->credit.reset();
             session->apply(ev::AdmitInput{});
             if (!session->first_admitted_at) session->first_admitted_at = admitted_at;
@@ -603,7 +740,7 @@ od_status od_session_poll(od_session* session, od_event* out) {
         const auto& item = session->delivered;
         *out = item.value;
         out->session_id = session->id.c_str();
-        if (out->kind == OD_DECISION || out->kind == OD_FAULTED) {
+        if (out->kind == OD_DECISION || out->kind == OD_FAULTED || out->kind == OD_VISION_STATE) {
             out->text = item.text.c_str();
             out->text_size = item.text.size();
         }
