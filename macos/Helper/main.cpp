@@ -173,6 +173,10 @@ json metrics_json(const od_unit_metrics& m) {
     if (m.present & OD_METRIC_UNIT_WALL) out["ms_unit_wall"] = m.ms_unit_wall;
     if (m.present & OD_METRIC_PENDING) out["pending_units"] = m.pending_units;
     if (m.present & OD_METRIC_RTF) out["rtf"] = m.rtf;
+    if (m.present & OD_METRIC_VISION_FRAME) {
+        constexpr std::array names{"none", "encoded", "skipped_throttled", "skipped_audio_only"};
+        out["vision_frame"] = names.at(m.vision_frame);
+    }
     return out;
 }
 
@@ -199,12 +203,14 @@ std::string c_string(std::string value) {
 }
 
 constexpr std::array vision_tiers{"audio_only", "throttled", "full"};
+constexpr std::array pressure_levels{"nominal", "fair", "serious", "critical"};
 
-od_vision_tier parse_tier(std::string_view name) {
-    for (std::size_t i = 0; i < vision_tiers.size(); ++i) {
-        if (name == vision_tiers[i]) return static_cast<od_vision_tier>(i);
+template<class Enum, size_t N>
+Enum parse_level(const std::array<const char*, N>& levels, std::string_view name, const char* error) {
+    for (std::size_t i = 0; i < levels.size(); ++i) {
+        if (name == levels[i]) return static_cast<Enum>(i);
     }
-    throw std::invalid_argument("unknown vision tier");
+    throw std::invalid_argument(error);
 }
 
 class Helper {
@@ -238,28 +244,35 @@ private:
         reject(op, *od_last_error() ? od_last_error() : "command unavailable");
     }
 
-    void add_vision(json& fields, const char* tier_key, const char* stride_key) const {
-        int32_t loaded = 0;
+    void add_vision(json& fields, const od_vision_event* snapshot = nullptr) const {
+        od_vision_event current{};
         if (session_) {
-            od_vision_tier tier;
-            int32_t stride;
-            const auto result = od_session_vision_state(session_, &loaded, &tier, &stride);
-            if (result != OD_OK) throw std::logic_error("cannot read live session vision state");
-            fields[tier_key] = vision_tiers.at(tier);
-            fields[stride_key] = stride;
-        } else if (bundle_ && od_bundle_vision_loaded(bundle_, &loaded) != OD_OK) {
+            if (!snapshot) {
+                const auto result = od_session_vision_detail(session_, &current.loaded, &current.requested_tier,
+                    &current.requested_stride, &current.effective_tier, &current.effective_stride,
+                    &current.pressure, &current.reason);
+                if (result != OD_OK) throw std::logic_error("cannot read live session vision state");
+                snapshot = &current;
+            }
+            fields["requested_tier"] = vision_tiers.at(snapshot->requested_tier);
+            fields["requested_stride"] = snapshot->requested_stride;
+            fields["tier"] = fields["effective_tier"] = vision_tiers.at(snapshot->effective_tier);
+            fields["stride"] = snapshot->effective_stride;
+            fields["pressure"] = pressure_levels.at(snapshot->pressure);
+            fields["reason"] = snapshot->reason;
+        } else if (bundle_ && od_bundle_vision_loaded(bundle_, &current.loaded) != OD_OK) {
             throw std::logic_error("cannot read bundle vision state");
         }
-        fields["vision_loaded"] = loaded != 0;
+        fields["vision_loaded"] = (snapshot ? snapshot->loaded : current.loaded) != 0;
     }
 
-    void vision_state(double transition_ms, bool pending = false) const {
+    void vision_state(double transition_ms, bool pending = false, const od_vision_event* snapshot = nullptr) const {
         json fields = json::object();
         if (session_) {
             fields["generation"] = generation_;
             fields["session_id"] = session_id_;
         }
-        add_vision(fields, "tier", "stride");
+        add_vision(fields, snapshot);
         if (transition_ms > 0) fields["ms_transition"] = transition_ms;
         if (pending) fields["pending"] = true;
         add_footprint(fields);
@@ -299,7 +312,11 @@ private:
         if (op == "get_status") {
             json fields{{"bundle_loaded", bundle_ != nullptr}, {"session_active", session_ != nullptr},
                         {"generation", generation_}};
-            add_vision(fields, "vision_tier", "vision_stride");
+            add_vision(fields);
+            if (session_) {
+                fields["vision_tier"] = fields.at("tier");
+                fields["vision_stride"] = fields.at("stride");
+            }
             add_footprint(fields);
             frames_.event("status", std::move(fields));
         } else if (op == "load_bundle") {
@@ -377,7 +394,8 @@ private:
                 request, "max_new_speak_tokens_per_chunk", options.max_new_speak_tokens_per_chunk);
             options.llm_temperature = field_float(request, "llm_temperature", options.llm_temperature);
             options.tts_temperature = field_float(request, "tts_temperature", options.tts_temperature);
-            options.vision_tier = parse_tier(request.value("vision_tier", std::string("audio_only")));
+            options.vision_tier = parse_level<od_vision_tier>(vision_tiers, request.value("vision_tier", std::string("audio_only")),
+                                                              "unknown vision tier");
             options.vision_stride = field_int(request, "vision_stride", options.vision_stride);
             const auto result = od_session_create(bundle_, &options, &session_);
             if (result != OD_OK) { checked(op, result); return; }
@@ -391,13 +409,30 @@ private:
             for (const auto& [name, action] : commands_) {
                 if (op == name) { checked(op, od_session_command(session_, action)); return; }
             }
-            if (op == "set_vision_tier") {
-                const auto tier = parse_tier(request.at("tier").get<std::string>());
-                const auto stride = field_int(request, "stride", od_default_session_options().vision_stride);
-                double ms = 0;
-                const auto result = od_session_set_vision_tier(session_, tier, stride, &ms);
-                if (result == OD_OK || result == OD_AGAIN) vision_state(ms, result == OD_AGAIN);
-                else checked(op, result);
+            if (op == "set_vision_tier" || op == "set_vision_policy" || op == "set_pressure") {
+                od_status result;
+                if (op == "set_vision_tier") {
+                    const auto tier = parse_level<od_vision_tier>(vision_tiers, request.at("tier").get<std::string>(), "unknown vision tier");
+                    const auto stride = field_int(request, "stride", od_default_session_options().vision_stride);
+                    result = od_session_set_vision_tier(session_, tier, stride, nullptr);
+                } else if (op == "set_pressure") {
+                    const auto pressure = parse_level<od_pressure_level>(pressure_levels, request.at("level").get<std::string>(),
+                                                                        "unknown pressure level");
+                    result = od_session_set_pressure(session_, pressure, nullptr);
+                } else {
+                    auto policy = od_default_vision_policy();
+                    policy.auto_throttle_while_speaking = request.value("auto_throttle_while_speaking", false);
+                    policy.throttled_stride = field_int(request, "throttled_stride", policy.throttled_stride);
+                    if (const auto units = request.find("idle_unload_units"); units != request.end()) {
+                        if (!units->is_number_unsigned() || units->get<uint64_t>() > std::numeric_limits<uint32_t>::max()) {
+                            throw std::invalid_argument("idle_unload_units must be a uint32");
+                        }
+                        policy.idle_unload_units = units->get<uint32_t>();
+                    }
+                    result = od_session_set_vision_policy(session_, &policy);
+                }
+                if (result == OD_AGAIN) vision_state(0, true);
+                else checked(op, result); // OD_OK is acknowledged by OD_VISION_STATE.
                 return;
             }
             if (op == "ack_playback") {
@@ -460,8 +495,8 @@ private:
             case OD_UNIT_METRICS:
                 name = "unit_metrics"; fields["unit_seq"] = event.unit_seq; break;
             case OD_VISION_STATE:
-                if (event.fault != OD_OK) reject("set_vision_tier", event.text);
-                vision_state(event.vision_transition_ms);
+                if (event.fault != OD_OK) reject(event.vision.operation ? event.vision.operation : "vision_policy", event.text);
+                vision_state(event.vision.transition_ms, false, &event.vision);
                 return true;
             case OD_INTERRUPTED: name = "interrupted"; break;
             case OD_FORCE_LISTEN_CHANGED:

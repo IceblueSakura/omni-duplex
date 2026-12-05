@@ -73,6 +73,7 @@ final class ResidentHelperHostTests: XCTestCase {
             loaded = False
             vision_loaded = False
             tier, stride = 'audio_only', 0
+            pressure = 'nominal'
             while True:
                 fr = next_frame()
                 if fr is None:
@@ -97,6 +98,9 @@ final class ResidentHelperHostTests: XCTestCase {
                                        'ms_tts': 95.5, 'ms_t2w_mel': 80.2, 'ms_t2w_vocoder': 65.1,
                                        'ms_unit_wall': 320.0, 'pending_units': 0, 'rtf': 0.32})
                     admitted += 1
+                    if MODE == 'adaptive':
+                        send_ctrl('input_credit', generation=gen, session_id=sid, epoch=epoch,
+                                  next_unit_seq=admitted + 1, prefetch=False)
                     continue
 
                 req = json.loads(body.decode('utf-8'))
@@ -165,6 +169,24 @@ final class ResidentHelperHostTests: XCTestCase {
                     vision_loaded = False
                     send_ctrl('vision_state', generation=gen, session_id=sid, tier=tier, stride=stride,
                               vision_loaded=False, ms_transition=2.5, footprint_bytes=124500)
+                elif op == 'set_vision_policy':
+                    assert MODE == 'adaptive' and req['generation'] == gen
+                    assert req['auto_throttle_while_speaking'] is True
+                    assert req['throttled_stride'] == 4 and req['idle_unload_units'] == 2
+                    send_ctrl('vision_state', generation=gen, session_id=sid, tier='full', stride=1,
+                              vision_loaded=True, requested_tier='full', effective_tier='full',
+                              requested_stride=1, pressure=pressure, reason='user')
+                elif op == 'set_pressure':
+                    assert MODE == 'adaptive' and req['generation'] == gen
+                    pressure = req['level']
+                    critical = pressure == 'critical'
+                    send_ctrl('vision_state', generation=gen, session_id=sid, requested_tier='full', requested_stride=1,
+                              tier='audio_only' if critical else 'full', effective_tier='audio_only' if critical else 'full',
+                              stride=0 if critical else 1, vision_loaded=not critical, pressure=pressure,
+                              reason='pressure_critical' if critical else 'pressure_recover')
+                    if critical:
+                        epoch += 1
+                        send_ctrl('suspended', generation=gen, session_id=sid, epoch=epoch)
                 elif op == 'ack_playback':
                     assert req['generation'] == gen and req['epoch'] == 1 and req['unit_seq'] == 1
                     send_ctrl('playback_acked', generation=gen, unit_seq=req['unit_seq'],
@@ -178,6 +200,9 @@ final class ResidentHelperHostTests: XCTestCase {
                     epoch += 1
                     send_ctrl('suspended', generation=gen, session_id='s', epoch=epoch)
                 elif op == 'resume':
+                    if pressure == 'critical':
+                        send_ctrl('rejected', op='resume', reason='cannot resume at critical pressure', generation=gen)
+                        continue
                     kv = ({'kv_used': 94, 'kv_capacity': 4096, 'kv_system_preserved': 80, 'dropped_turns': 0,
                            'dropped_units': 0, 'kv_revision': 2, 'rolled_back_units': 1, 'rolled_back_tokens': 7}
                           if MODE == 'ack' else None)
@@ -504,6 +529,118 @@ final class ResidentHelperHostTests: XCTestCase {
         XCTAssertEqual(status2, 0)
         XCTAssertTrue(clean2)
         XCTAssertNil(reason2)
+    }
+
+    func testCriticalPressureRevokesCreditAndNeedsExplicitResume() async throws {
+        let (host, start) = makeHostStream()
+        var cursor = start
+        addTeardownBlock { await MainActor.run { host.terminate() } }
+        try host.launch(executable: makeMockHelper(mode: "adaptive"), log: .standardError, operationTimeout: 5)
+        _ = try await waitControl("hello", &cursor)
+        let policy = ResidentHelperHost.VisionPolicy(autoThrottleWhileSpeaking: true, throttledStride: 4, idleUnloadUnits: 2)
+        XCTAssertThrowsError(try host.setVisionPolicy(policy))
+        XCTAssertThrowsError(try host.setPressure(.critical))
+        try host.loadBundle(modelPath: URL(fileURLWithPath: "/model.gguf"), referenceAudio: URL(fileURLWithPath: "/voice.wav"))
+        _ = try await waitControl("bundle_ready", &cursor)
+        try host.createSession(.init(sessionId: "adaptive", visionTier: .full))
+        _ = try await waitControl("input_credit", &cursor)
+        try host.setVisionPolicy(policy)
+        let configured = try await waitControl("vision_state", &cursor)
+        XCTAssertEqual(ResidentHelperHost.Event.control(configured).visionDetail?.requestedTier, .full)
+        try host.pushPCM(Data(count: 32000)) // policy did not consume the outstanding credit
+        _ = try await waitControl("unit_metrics", &cursor)
+        let oldCredit = try await waitControl("input_credit", &cursor)
+        XCTAssertEqual(oldCredit["next_unit_seq"] as? UInt64, 2)
+
+        try host.setPressure(.critical)
+        let critical = try await waitControl("vision_state", &cursor)
+        XCTAssertEqual(ResidentHelperHost.VisionDetail.parse(critical)?.pressure, .critical)
+        let suspended = try await waitControl("suspended", &cursor)
+        XCTAssertEqual(suspended["epoch"] as? UInt64, 2)
+        try host.resume()
+        let rejected = try await waitControl("rejected", &cursor)
+        XCTAssertEqual(rejected["op"] as? String, "resume")
+        try host.setPressure(.nominal)
+        let recovered = try await waitControl("vision_state", &cursor)
+        XCTAssertEqual(ResidentHelperHost.VisionDetail.parse(recovered)?.reason, .pressureRecover)
+        try host.setVisionPolicy(policy) // accepted in suspended state
+        _ = try await waitControl("vision_state", &cursor)
+        XCTAssertThrowsError(try host.pushPCM(Data(count: 32000))) {
+            XCTAssertEqual($0 as? ResidentHelperHost.Failure, .missingCredit)
+        }
+        try host.resume()
+        _ = try await waitControl("resumed", &cursor)
+        let credit = try await waitControl("input_credit", &cursor)
+        XCTAssertEqual(credit["epoch"] as? UInt64, 2)
+        XCTAssertEqual(credit["next_unit_seq"] as? UInt64, 2)
+        try host.finish()
+        _ = try await waitControl("closed", &cursor)
+        try host.shutdown()
+        let (exit, clean, _) = try await waitReaped(&cursor)
+        XCTAssertEqual(exit, 0)
+        XCTAssertTrue(clean)
+    }
+
+    func testSystemPressureMonitorMapsAndDeduplicatesBothSignals() async {
+        final class Source: SystemPressureSource {
+            var thermalState = ProcessInfo.ThermalState.nominal
+            var isLowPowerModeEnabled = false
+        }
+        let source = Source(), center = NotificationCenter()
+        typealias Pressure = ResidentHelperHost.PressureLevel
+        var observed: [Pressure] = []
+        let notified = expectation(description: "native notification triggers refresh")
+        let monitor = SystemPressureMonitor(source: source, notificationCenter: center) { level in
+            observed.append(level)
+            if observed.count == 7 { notified.fulfill() }
+        }
+        let signals: [(ProcessInfo.ThermalState, Bool)] = [
+            (.nominal, false), (.nominal, true), (.fair, true), (.fair, false),
+            (.serious, false), (.serious, true), (.critical, true), (.critical, false),
+            (.nominal, true), (.nominal, false),
+        ]
+        for (thermal, lowPower) in signals {
+            source.thermalState = thermal
+            source.isLowPowerModeEnabled = lowPower
+            monitor.refresh()
+        }
+        XCTAssertEqual(observed, [.nominal, .fair, .serious, .critical, .fair, .nominal])
+        source.isLowPowerModeEnabled = true
+        center.post(name: .NSProcessInfoPowerStateDidChange, object: nil)
+        await fulfillment(of: [notified], timeout: 2)
+        XCTAssertEqual(monitor.currentLevel, .fair)
+        XCTAssertEqual(observed.last, .fair)
+    }
+
+    func testL1VisionIndicatorUsesOnlyActualFrameTelemetry() throws {
+        typealias Host = ResidentHelperHost
+        let fields: [String: Any] = ["v": 1, "event": "vision_state", "vision_loaded": true,
+                                     "effective_tier": "throttled", "requested_tier": "full", "requested_stride": 1,
+                                     "stride": 3, "pressure": "fair", "reason": "pressure_fair"]
+        let vision = try XCTUnwrap(Host.Event.control(fields).visionDetail)
+        let frames: [(String?, Host.VisionFrameStatus?)] = [
+            ("encoded", .encoded), ("skipped_throttled", .skippedThrottled), ("skipped_audio_only", .skippedAudioOnly), (nil, nil),
+        ]
+        for (wire, expected) in frames {
+            let metrics: [String: Any] = wire.map { ["vision_frame": $0] } ?? [:]
+            let event = Host.ControlEvent.parse(["v": 1, "event": "unit_metrics", "generation": 1,
+                                                 "session_id": "s", "epoch": 1, "unit_seq": 1, "metrics": metrics])
+            guard case .unitMetrics(_, _, _, _, let decoded, _) = event else { return XCTFail("metrics missing") }
+            XCTAssertEqual(decoded.visionFrame, expected)
+            let indicator = Host.L1VisionIndicator(isPreviewActive: true, isSessionActive: true,
+                                                  vision: vision, frameStatus: decoded.visionFrame)
+            XCTAssertTrue(indicator.isPreviewActive)
+            XCTAssertEqual(indicator.isModelSeeingFrames, expected == .encoded)
+            XCTAssertTrue(indicator.visionLoaded)
+            XCTAssertEqual(indicator.requestedTier, .full)
+            XCTAssertEqual(indicator.effectiveTier, .throttled)
+            XCTAssertEqual(indicator.reason, .pressureFair)
+            XCTAssertEqual(indicator.pressure, .fair)
+        }
+        XCTAssertFalse(Host.L1VisionIndicator(isPreviewActive: true, isSessionActive: false,
+                                              vision: vision, frameStatus: .encoded).isModelSeeingFrames)
+        XCTAssertTrue(Host.L1VisionIndicator(isPreviewActive: false, isSessionActive: true,
+                                             vision: vision, frameStatus: .encoded).isModelSeeingFrames)
     }
 
     func testVisionControlsAndMediaFramePreserveCredit() async throws {

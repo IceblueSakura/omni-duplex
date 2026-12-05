@@ -38,23 +38,32 @@ def state(event, loaded, tier=None, stride=None):
             f'unexpected vision state: {event}')
 
 
-def transition(label, before, after, loading):
+def detail(event, loaded, tier, stride, *, pressure, reason):
+    state(event, loaded, tier, stride)
+    require(event.get('tier') == event.get('effective_tier') == tier and event.get('stride') == stride
+            and event.get('requested_tier') == 'full' and event.get('requested_stride') == 1
+            and event.get('pressure') == pressure and event.get('reason') == reason, f'wrong vision detail: {event}')
+
+
+def transition(label, before, after, loading, min_mib=64):
     ms = after.get('ms_transition', 0)
     delta = (after['footprint_bytes'] - before['footprint_bytes']) / MIB
-    require(math.isfinite(ms) and ms > 0 and (delta if loading else -delta) > 64,
-            f'{label}: expected real transition and >64 MiB footprint change, got {ms} ms, {delta} MiB')
+    require(math.isfinite(ms) and ms > 0 and (delta if loading else -delta) > min_mib,
+            f'{label}: expected real transition and >{min_mib} MiB footprint change, got {ms} ms, {delta} MiB')
     print(f'PASS {label}: {ms:.3f} ms, {delta:+.3f} MiB '
           f"({before['footprint_bytes'] / MIB:.3f} -> {after['footprint_bytes'] / MIB:.3f} MiB)", flush=True)
     return dict(ms_transition=ms, delta_mib=delta, before=before, after=after)
 
 
-def check_metrics(events, seq, vision):
+def check_metrics(events, seq, frame_status):
     samples = [e for e in events if e.get('unit_seq') == seq and e['event'] in ('decision', 'unit_metrics')]
     require(samples and samples[0]['event'] == 'decision', f'missing decision/metrics for unit {seq}')
     for event in samples:
         metrics = event['metrics']
-        require((metrics.get('ms_vpm', 0) > 0 if vision else 'ms_vpm' not in metrics),
+        require((metrics.get('ms_vpm', 0) > 0 if frame_status == 'encoded' else 'ms_vpm' not in metrics),
                 f'untruthful VPM metric for {seq}: {event}')
+        require((metrics.get('vision_frame') == frame_status if frame_status else 'vision_frame' not in metrics),
+                f'untruthful vision frame status for {seq}: {event}')
     metrics = samples[-1]['metrics']
     require(all(math.isfinite(metrics.get(k, 0)) and metrics.get(k, 0) > 0
                 for k in ('ms_apm', 'ms_llm_prefill', 'ms_llm_decode', 'ms_unit_wall', 'rtf')), f'incomplete unit {seq}')
@@ -115,7 +124,7 @@ async def ladder(client, pairs):
     for seq in range(1, 4):
         await push(seq, pairs[seq - 1])
         credit = await client.receive('input_credit')
-        row, decision = check_metrics(client.seen, seq, True)
+        row, decision = check_metrics(client.seen, seq, 'encoded')
         groups['full'].append(row)
 
     await client.send('set_vision_tier', generation=generation, tier='throttled', stride=3)
@@ -138,7 +147,7 @@ async def ladder(client, pairs):
                     and unloaded['session_id'] == 'paced-ladder', f'wrong completion: {unloaded}')
             reclaimed = transition('live VPM unload at Encode retirement', pending, unloaded, False)
         credit = await client.receive('input_credit')
-        row, decision = check_metrics(client.seen, seq, seq in (4, 7))
+        row, decision = check_metrics(client.seen, seq, 'encoded' if seq in (4, 7) else 'skipped_throttled')
         groups['throttled'].append(row)
 
     # Reclaim during the response so we can see audio continue without VPM.
@@ -152,7 +161,7 @@ async def ladder(client, pairs):
     for seq, pair in enumerate(remaining, first_audio_seq):
         await push(seq, pair)
         credit = await client.receive('input_credit')
-        row, decision = check_metrics(client.seen, seq, False)
+        row, decision = check_metrics(client.seen, seq, 'skipped_audio_only' if pair[1] else None)
         groups['audio_only'].append(row)
         kv = decision['kv']
         require(decision['generation'] == generation and decision['epoch'] == epoch
@@ -178,10 +187,44 @@ async def ladder(client, pairs):
                 metrics={tier: summarize(f'paced {tier}', rows) for tier, rows in groups.items()})
 
 
-async def full_trial(client, pairs, overlap):
-    label = f'full-overlap-{int(overlap)}'
+def adaptive_frames(events):
+    frames = {}
+    tier = 'full'
+    ordinal = 0
+    speaking = False
+    transitions = []
+    for e in events:
+        kind = e['event']
+        if kind == 'decision':
+            speaking = e['decision'] != 'listen'
+        elif kind == 'vision_state':
+            if e['reason'] == 'speak_throttle':
+                require(speaking and tier == 'full', f'throttled without a speaking decision: {e}')
+                detail(e, True, 'throttled', 3, pressure='nominal', reason='speak_throttle')
+            elif e['reason'] == 'speak_restore':
+                require(not speaking and tier == 'throttled', f'restored without a Listen decision: {e}')
+                detail(e, True, 'full', 1, pressure='nominal', reason='speak_restore')
+            else:
+                raise RuntimeError(f'unexpected policy transition: {e}')
+            require('ms_transition' not in e, f'speaking policy should not change VPM residency: {e}')
+            tier, ordinal = e['tier'], 0
+            transitions.append(e)
+        elif kind == 'stage' and e['stage'] == 'encode':
+            require(tier == ('throttled' if speaking else 'full'), f'dispatch did not follow previous decision: {e}')
+            frames[e['unit_seq']] = 'encoded' if tier == 'full' or ordinal % 3 == 0 else 'skipped_throttled'
+            ordinal += 1
+    require(transitions and 'skipped_throttled' in frames.values(), 'adaptive trial did not exercise speak throttling')
+    return frames, transitions
+
+
+async def full_trial(client, pairs, overlap, *, adaptive=False):
+    label = 'adaptive-overlap' if adaptive else f'full-overlap-{int(overlap)}'
     begin = len(client.seen)
     generation, credit = await start(client, label, overlap=overlap, tier='full')
+    if adaptive:
+        await client.send('set_vision_policy', generation=generation, auto_throttle_while_speaking=True, throttled_stride=3)
+        detail(await client.receive('vision_state'), True, 'full', 1, pressure='nominal', reason='user')
+        begin = len(client.seen)
     start_at = time.monotonic()
     for seq, (pcm, image) in enumerate(pairs, 1):
         require(credit['next_unit_seq'] == seq, f'wrong credit for {label}: {credit}')
@@ -191,7 +234,8 @@ async def full_trial(client, pairs, overlap):
         await client.receive('input_idle')
     wall_ms = 1000 * (time.monotonic() - start_at)
     events = client.seen[begin:]
-    rows = [check_metrics(events, seq, True)[0] for seq in range(1, len(pairs) + 1)]
+    frames, transitions = adaptive_frames(events) if adaptive else ({seq: 'encoded' for seq in range(1, len(pairs) + 1)}, [])
+    rows = [check_metrics(events, seq, frames[seq])[0] for seq in range(1, len(pairs) + 1)]
     metrics_at = {e['unit_seq']: i for i, e in enumerate(events) if e['event'] == 'unit_metrics'}
     prefetch = {e['next_unit_seq'] for e in events if e['event'] == 'input_credit' and e['prefetch']}
     # A credit alone is not proof of overlap. Encode must dispatch before the
@@ -201,14 +245,18 @@ async def full_trial(client, pairs, overlap):
                   and i < metrics_at.get(e['unit_seq'] - 1, -1)]
     require(bool(overlapped) == overlap, f'{label}: wrong Encode overlap, prefetch={prefetch}, overlap={overlapped}')
     decisions = [(e['unit_seq'], e['decision'], e['text']) for e in events if e['event'] == 'decision']
+    speaking = [rows[seq - 1]['ms_unit_wall'] for seq, decision, _ in decisions if decision != 'listen']
+    first_speech = next((seq for seq, decision, _ in decisions if decision != 'listen'), len(pairs) + 1)
+    startup_listen = [seq for seq, decision, _ in decisions if seq < first_speech and decision == 'listen']
     audio = [e for e in events if e['event'] == 'audio_pcm']
     pcm_frames = [(e['unit_seq'], e['frames']) for e in audio]
-    require(any(e['nonzero'] for e in audio) and any(all(k in row for k in ('ms_tts', 'ms_t2w_mel', 'ms_t2w_vocoder')) for row in rows),
+    require(speaking and any(e['nonzero'] for e in audio)
+            and any(all(k in row for k in ('ms_tts', 'ms_t2w_mel', 'ms_t2w_vocoder')) for row in rows),
             f'{label}: did not exercise the speaking pipeline')
 
     # Leave playback unacknowledged. A true rewind truncates and replays the
     # affected suffix, whose retained inputs all include image embeddings.
-    before = check_metrics(events, len(pairs), True)[1]['kv']
+    before = check_metrics(events, len(pairs), frames[len(pairs)])[1]['kv']
     await client.send('interrupt', generation=generation)
     cut = await client.receive('interrupted')
     after = cut['kv']
@@ -218,18 +266,131 @@ async def full_trial(client, pairs, overlap):
             f'expected real vision KV replay: {before} -> {after}')
     credit = await client.receive('input_credit')
     require(credit['epoch'] == cut['epoch'] and credit['next_unit_seq'] == len(pairs) + 1, 'stale credit after vision rewind')
+    if adaptive:
+        restored = [e for e in client.seen[begin + len(events):] if e['event'] == 'vision_state']
+        restore_trigger = 'Listen' if transitions[-1]['reason'] == 'speak_restore' else 'interrupt'
+        if restore_trigger == 'interrupt':
+            require(restored, 'interrupt did not restore full vision')
+            detail(restored[-1], True, 'full', 1, pressure='nominal', reason='speak_restore')
+        transitions.extend(restored)
+        require(startup_listen and all(frames[seq] == 'encoded' for seq in startup_listen), 'startup Listen did not encode every frame')
+        print(f'PASS adaptive admission: Listen encoded={startup_listen}, '
+              f'skipped_throttled={[seq for seq, frame in frames.items() if frame == "skipped_throttled"]}; '
+              f'{restore_trigger} restored full vision', flush=True)
     await client.input_pcm(credit, pairs[-1][0], flags=1)  # full tier, but no image
     await client.receive('input_credit')
-    _, next_decision = check_metrics(client.seen[begin:], len(pairs) + 1, False)
+    _, next_decision = check_metrics(client.seen[begin:], len(pairs) + 1, None)
     require(next_decision['kv']['kv_revision'] == after['kv_revision'] and next_decision['kv']['kv_used'] > after['kv_used'],
             f'vision replay did not preserve KV: {next_decision}')
     await finish(client, generation, len(pairs) + 1)
-    print(f'PASS {label}: {wall_ms:.3f} ms for {len(pairs)} paired units, overlapping image-bearing Encode units={overlapped}', flush=True)
+    print(f'PASS {label}: {wall_ms:.3f} ms for {len(pairs)} paired units, overlapping Encode units={overlapped}', flush=True)
     print(f"  vision KV replay: used {before['kv_used']} -> {after['kv_used']}, revision {before['kv_revision']} -> "
           f"{after['kv_revision']}, rolled_back_units={after['rolled_back_units']}, "
           f"tokens={after['rolled_back_tokens']}; no ms_vpm without image", flush=True)
-    return dict(overlapped_image_units=overlapped, wall_ms=wall_ms, metrics=summarize(label, rows),
+    return dict(overlapped_encode_units=overlapped, overlapped_image_units=[seq for seq in overlapped if frames[seq] == 'encoded'],
+                wall_ms=wall_ms, metrics=summarize(label, rows),
+                speaking_ms=dict(n=len(speaking), median=statistics.median(speaking), max=max(speaking)),
+                vision_frames=frames, policy_transitions=transitions,
                 replay_before=before, replay_after=after, decisions=decisions, pcm_frames=pcm_frames)
+
+
+async def idle_policy(client, pairs):
+    generation, credit = await start(client, 'idle-policy', overlap=False, tier='full')
+    await client.send('set_vision_policy', generation=generation, idle_unload_units=2)
+    detail(await client.receive('vision_state'), True, 'full', 1, pressure='nominal', reason='user')
+    begin = len(client.seen)
+    await client.input_pcm(credit, pairs[0][0], flags=1, image=pairs[0][1])
+    credit = await client.receive('input_credit')
+    check_metrics(client.seen[begin:], 1, 'encoded')
+    await client.input_pcm(credit, pairs[1][0], flags=1)
+    credit = await client.receive('input_credit')
+    check_metrics(client.seen[begin:], 2, None)
+    warm = await client.status(loaded=True, active=True, generation=generation)
+    detail(warm, True, 'full', 1, pressure='nominal', reason='user')
+
+    await client.input_pcm(credit, pairs[2][0], flags=1)
+    cold = await client.receive('vision_state')
+    detail(cold, False, 'audio_only', 0, pressure='nominal', reason='idle_unload')
+    unload = transition('policy idle_unload after two audio units', warm, cold, False, min_mib=768)
+    credit = await client.receive('input_credit')
+    check_metrics(client.seen[begin:], 3, None)
+
+    await client.input_pcm(credit, pairs[3][0], flags=1, image=pairs[3][1])
+    reloaded = await client.receive('vision_state')
+    detail(reloaded, True, 'full', 1, pressure='nominal', reason='idle_reload')
+    reload = transition('policy idle_reload on next image', cold, reloaded, True, min_mib=768)
+    stage = await client.receive('stage')
+    require(stage['stage'] == 'encode' and stage['unit_seq'] == 4, 'reload did not precede the next Encode')
+    await client.receive('input_credit')
+    row, _ = check_metrics(client.seen[begin:], 4, 'encoded')
+    await finish(client, generation, 4)
+    return dict(unload=unload, reload=reload, reloaded_frame=row)
+
+
+async def pressure_ladder(client, pairs):
+    generation, credit = await start(client, 'pressure-ladder', overlap=False, tier='full')
+    begin = len(client.seen)
+    nominal = await client.status(loaded=True, active=True, generation=generation)
+    detail(nominal, True, 'full', 1, pressure='nominal', reason='user')
+    for op, fields in [('set_vision_policy', {'throttled_stride': 1}), ('set_vision_policy', {'idle_unload_units': -1}),
+                       ('set_vision_policy', {'auto_throttle_while_speaking': 1}), ('set_pressure', {'level': 'warm'})]:
+        await client.send(op, generation=generation, **fields)
+        require((await client.receive('rejected'))['op'] == op, f'invalid {op} was not rejected: {fields}')
+    await client.send('set_pressure', generation=generation, level='fair')
+    fair = await client.receive('vision_state')
+    detail(fair, True, 'throttled', 3, pressure='fair', reason='pressure_fair')
+    require('ms_transition' not in fair, 'Fair changed VPM residency')
+    for seq, (pcm, image) in enumerate(pairs[:4], 1):
+        await client.input_pcm(credit, pcm, flags=1, image=image)
+        if seq == 4:
+            stage = await client.receive('stage')
+            require(stage['stage'] == 'encode' and stage['unit_seq'] == seq, f'expected in-flight Encode: {stage}')
+            await client.send('set_pressure', generation=generation, level='serious')
+            pending = await client.receive('vision_state')
+            detail(pending, True, 'throttled', 3, pressure='fair', reason='pressure_fair')
+            require(pending.get('pending') is True and 'ms_transition' not in pending, f'wrong pending pressure state: {pending}')
+            serious = await client.receive('vision_state')
+            detail(serious, False, 'audio_only', 0, pressure='serious', reason='pressure_serious')
+            require(not serious.get('pending'), f'deferred pressure did not finish: {serious}')
+            unload = transition('pressure_serious unload at Encode retirement', pending, serious, False, min_mib=768)
+        credit = await client.receive('input_credit')
+        check_metrics(client.seen[begin:], seq, 'encoded' if seq in (1, 4) else 'skipped_throttled')
+
+    await client.input_pcm(credit, pairs[4][0], flags=1, image=pairs[4][1])
+    credit = await client.receive('input_credit')
+    _, audio = check_metrics(client.seen[begin:], 5, 'skipped_audio_only')
+    await client.send('set_pressure', generation=generation, level='critical')
+    critical = await client.receive('vision_state')
+    detail(critical, False, 'audio_only', 0, pressure='critical', reason='pressure_critical')
+    suspended = await client.receive('suspended')
+    require(suspended['epoch'] == credit['epoch'] + 1 and suspended['kv'] == audio['kv'], f'critical drain lost KV: {suspended}')
+    await client.send('resume', generation=generation)
+    require((await client.receive('rejected'))['op'] == 'resume', 'resumed while still critical')
+
+    after_suspend = len(client.seen)
+    await client.send('set_pressure', generation=generation, level='nominal')
+    recovered = await client.receive('vision_state')
+    detail(recovered, True, 'full', 1, pressure='nominal', reason='pressure_recover')
+    reload = transition('pressure_recover VPM reload (still suspended)', critical, recovered, True, min_mib=768)
+    await client.status(loaded=True, active=True, generation=generation)
+    # Even a push using the would-be new epoch cannot consume an input credit.
+    await client.input_pcm(dict(credit, epoch=suspended['epoch']), pairs[5][0])
+    require((await client.receive('rejected'))['op'] == 'push_unit'
+            and not any(e['event'] in ('resumed', 'input_credit') for e in client.seen[after_suspend:]),
+            'pressure recovery automatically resumed the session')
+    await client.send('resume', generation=generation)
+    resumed = await client.receive('resumed')
+    require(resumed['epoch'] == suspended['epoch'] and resumed['kv'] == suspended['kv'], 'explicit resume lost retained KV')
+    credit = await client.receive('input_credit')
+    require(credit['epoch'] == resumed['epoch'] and credit['next_unit_seq'] == 6, f'wrong credit after resume: {credit}')
+    await client.input_pcm(credit, pairs[5][0], flags=1, image=pairs[5][1])
+    await client.receive('input_credit')
+    check_metrics(client.seen[begin:], 6, 'encoded')
+    await finish(client, generation, 6)
+    print(f"PASS pressure ladder: full → throttled/3 → audio_only → suspended (epoch={suspended['epoch']}); "
+          f"nominal stayed suspended, explicit resume retained KV={resumed['kv']['kv_used']} and restored image Encode", flush=True)
+    return dict(nominal=nominal, fair=fair, serious=unload, critical=critical, suspended=suspended,
+                recovered=reload, resumed=resumed)
 
 
 async def run(args):
@@ -237,7 +398,7 @@ async def run(args):
     assets = args.upstream / 'tools/omni/assets'
     pairs = fixtures(assets)
     root = args.output
-    root.mkdir()
+    root.mkdir(exist_ok=True)
     work = root / 'no-record'
     work.mkdir()
     with (root / 'helper.log').open('wb') as log, (root / 'events.ndjson').open('w') as evidence:
@@ -271,6 +432,15 @@ async def run(args):
             overlap = await full_trial(client, pairs, True)
             require(serial['decisions'] == overlap['decisions'] and serial['pcm_frames'] == overlap['pcm_frames'],
                     'overlap changed decision/text or PCM packet lengths')
+            await client.send('set_vision', enabled=False)
+            state(await client.receive('vision_state'), False)
+            adaptive = await full_trial(client, pairs, True, adaptive=True)
+            for label, result in [('static full', overlap), ('adaptive speak_throttle', adaptive)]:
+                speech = result['speaking_ms']
+                print(f"A/B {label}: {result['wall_ms']:.3f} ms wall; speaking median {speech['median']:.3f} ms, "
+                      f"max {speech['max']:.3f} ms (n={speech['n']})", flush=True)
+            idle = await idle_policy(client, pairs)
+            pressure = await pressure_ladder(client, pairs)
             await client.send('shutdown')
             await client.receive('bye')
             require(await asyncio.wait_for(proc.wait(), 5) == 0, 'Helper did not exit after shutdown')
@@ -279,7 +449,8 @@ async def run(args):
                 proc.kill()
                 await proc.wait()
     require(not list(work.iterdir()), 'Helper left files in working directory')
-    summary = dict(idle_load=idle_load, idle_unload=idle_unload, ladder=tiers, full_serial=serial, full_overlap=overlap)
+    summary = dict(idle_load=idle_load, idle_unload=idle_unload, ladder=tiers, full_serial=serial, full_overlap=overlap,
+                   adaptive_overlap=adaptive, idle_policy=idle, pressure_ladder=pressure)
     (root / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     print(f'PASS vision feasibility: {root / "summary.json"}', flush=True)
 

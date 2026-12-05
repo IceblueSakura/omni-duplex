@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 /// Owner of one resident, framed Helper. This does not own the audio device or
-/// decide App policy (routing, recording, thermal suspension, retry UX).
+/// decide App policy (routing, recording, pressure signal delivery, retry UX).
 @MainActor public final class ResidentHelperHost {
     public struct Audio {
         public let generation, unitSeq, epoch: UInt64
@@ -96,6 +96,7 @@ import Foundation
         body["v"] = 1
         body["op"] = op
         body["generation"] = nil
+        let sessionControls = ["ack_playback", "set_vision_tier", "set_vision_policy", "set_pressure"]
         let next: Phase?
         switch (op, c.phase) {
         case ("get_status", _) where c.phase != .stopping: next = nil
@@ -107,13 +108,12 @@ import Foundation
         case ("suspend", .active): next = .pausing
         case ("resume", .suspended): next = .resuming
         case ("finish", .active), ("finish", .suspended), ("abort", .active), ("abort", .suspended): next = .closing
-        case ("ack_playback", .active), ("ack_playback", .pausing), ("ack_playback", .suspended): next = nil
-        case ("set_vision_tier", .active), ("set_vision_tier", .pausing), ("set_vision_tier", .suspended): next = nil
+        case (_, let phase) where sessionControls.contains(op) && [.active, .pausing, .suspended].contains(phase): next = nil
         case ("interrupt", .active), ("force_listen_on", .active), ("force_listen_off", .active),
              ("update_runtime_params", .active): next = .active
         default: throw Failure.invalidState
         }
-        if next != nil || op == "ack_playback" || op == "set_vision_tier", let generation = c.generation {
+        if next != nil || sessionControls.contains(op), let generation = c.generation {
             body["generation"] = generation
         }
         let payload = try JSONSerialization.data(withJSONObject: body)
@@ -260,9 +260,13 @@ import Foundation
             guard let epoch = event["epoch"] as? UInt64, epoch > c.epoch else { force(c, "invalid_epoch"); return }
             c.epoch = epoch; c.credit = nil
         case "suspended":
-            guard c.phase == .pausing, let epoch = event["epoch"] as? UInt64, epoch > c.epoch
+            guard [.active, .pausing, .closing].contains(c.phase), let generation = c.generation,
+                  event["generation"] as? UInt64 == generation, let epoch = event["epoch"] as? UInt64, epoch > c.epoch
             else { force(c, "invalid_suspended_state"); return }
-            c.epoch = epoch; c.phase = .suspended; c.deadline?.cancel()
+            c.epoch = epoch; c.credit = nil
+            // Critical pressure can suspend without a host suspend command.
+            // A finish already sent while the Helper was draining still owns the watchdog.
+            if c.phase != .closing { c.phase = .suspended; c.deadline?.cancel() }
         case "resumed" where c.phase == .resuming:
             guard event["epoch"] as? UInt64 == c.epoch else { force(c, "invalid_resumed_epoch"); return }
             c.phase = .active
@@ -272,6 +276,7 @@ import Foundation
             else { c.phase = .idle; c.generation = nil; c.credit = nil; c.deadline?.cancel() }
         case "rejected":
             if [.loading, .unloading, .creating].contains(c.phase) { c.phase = .idle; c.deadline?.cancel() }
+            if c.phase == .resuming && event["op"] as? String == "resume" { c.phase = .suspended; c.deadline?.cancel() }
         case "runtime_params", "force_listen", "unit_metrics", "status", "playback_acked", "vision_state": break
         case "bye" where c.phase == .stopping: c.bye = true
         default: force(c, "unexpected_helper_event"); return

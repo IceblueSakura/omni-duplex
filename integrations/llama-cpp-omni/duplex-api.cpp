@@ -1,5 +1,6 @@
 #define OMNI_DUPLEX_DEFINE_LEGACY_DEFAULTS
 #include "omni/duplex.h"
+#include "omni/vision_policy.hpp"
 
 #include "model-files.hpp"
 #include "staged-backend.hpp"
@@ -27,16 +28,14 @@ template<class F> double time_transition(F&& change) {
     return change() ? elapsed_ms(start) : 0.0;
 }
 
-int effective_stride(od_vision_tier tier, int stride) {
-    switch (tier) {
-        case OD_VISION_AUDIO_ONLY: return 0;
-        case OD_VISION_FULL: return 1;
-        case OD_VISION_THROTTLED:
-            if (stride >= 2 && stride <= 30) return stride;
-            throw std::invalid_argument("throttled vision stride must be 2..30");
-    }
-    throw std::invalid_argument("unknown vision tier");
-}
+static_assert(OD_VISION_AUDIO_ONLY == static_cast<int>(VisionTier::AudioOnly) &&
+              OD_VISION_THROTTLED == static_cast<int>(VisionTier::Throttled) &&
+              OD_VISION_FULL == static_cast<int>(VisionTier::Full));
+static_assert(OD_PRESSURE_NOMINAL == static_cast<int>(PressureLevel::Nominal) &&
+              OD_PRESSURE_FAIR == static_cast<int>(PressureLevel::Fair) &&
+              OD_PRESSURE_SERIOUS == static_cast<int>(PressureLevel::Serious) &&
+              OD_PRESSURE_CRITICAL == static_cast<int>(PressureLevel::Critical));
+static_assert(sizeof(od_vision_event) <= sizeof(od_session_summary));
 
 // Keep the original return-by-value ABI in addition to accepting previously
 // compiled callers' option prefixes. New callers use the v2 factory symbols.
@@ -146,7 +145,12 @@ struct od_session {
     std::deque<OwnedEvent> pending;
     OwnedEvent delivered;
     std::optional<std::pair<Id, Epoch>> credit;
-    std::optional<int> pending_vision_stride;
+    VisionPolicy vision;
+    struct VisionUpdate {
+        VisionPolicy policy;
+        const char* operation = nullptr;
+    };
+    std::optional<VisionUpdate> pending_vision;
     bool credit_prefetch = false;
     bool finishing = false;
     bool aborted = false;
@@ -164,12 +168,12 @@ struct od_session {
     };
     std::unordered_map<Id, UnitTrace> traces;
 
-    od_session(ModelBundle& bundle, std::string identity, const SessionConfig& config, bool overlap, int vision_stride)
+    od_session(ModelBundle& bundle, std::string identity, const SessionConfig& config, bool overlap, VisionPolicy policy)
         : id(std::move(identity)), overlap_encode(overlap),
           runtime(Config{.input_capacity = 1, .max_jobs = overlap ? 2u : 1u, .allow_faults = true, .rolling = true}),
           backend(std::make_unique<LlamaBackend>(runtime.runtime_id(), memory_input,
-              std::numeric_limits<Id>::max(), bundle, config, overlap)) {
-        backend->set_vision_stride(vision_stride);
+              std::numeric_limits<Id>::max(), bundle, config, overlap)), vision(policy) {
+        backend->set_vision_stride(vision.detail().effective_stride);
     }
 
     OwnedEvent& emit(od_event_kind kind, Epoch epoch, Id seq = 0) {
@@ -178,6 +182,56 @@ struct od_session {
         item.value.epoch = epoch;
         item.value.unit_seq = seq;
         return item;
+    }
+
+    VisionUpdate next_vision() const { return pending_vision.value_or(VisionUpdate{vision}); }
+
+    od_vision_event vision_snapshot(double ms = 0, const char* operation = nullptr) const {
+        const auto& d = vision.detail();
+        return {ms, backend->vision_loaded(), static_cast<od_vision_tier>(d.requested_tier),
+                static_cast<od_vision_tier>(d.effective_tier), d.requested_stride, d.effective_stride,
+                static_cast<od_pressure_level>(d.pressure), to_string(d.reason), operation};
+    }
+
+    od_status flush_vision(double* out_ms = nullptr, bool report_failure = true) {
+        if (out_ms) *out_ms = 0;
+        if (!pending_vision) return OD_OK;
+        if (backend->encode_pending()) return OD_AGAIN;
+        const auto update = *std::exchange(pending_vision, std::nullopt);
+        const auto before = vision.detail();
+        double ms = 0;
+        const auto status = protect([&] {
+            const auto stride = update.policy.detail().effective_stride;
+            if (stride != before.effective_stride) ms = time_transition([&] { return backend->set_vision_stride(stride); });
+            vision = update.policy;
+            return OD_OK;
+        });
+        if (out_ms) *out_ms = ms;
+        if ((status != OD_OK && report_failure) || (status == OD_OK && (update.operation || ms > 0 || before != vision.detail()))) {
+            auto& item = emit(OD_VISION_STATE, runtime.snapshot().state.epoch);
+            item.value.vision = vision_snapshot(ms, update.operation);
+            item.value.fault = status;
+            item.text = status == OD_OK ? item.value.vision.reason : last_error;
+        }
+        return status;
+    }
+
+    od_status change_vision(VisionUpdate update, const char* operation, double* out_ms = nullptr) {
+        if (pending.size() >= event_capacity) return fail(OD_BLOCKED, "poll pending events before issuing another command");
+        const auto life = runtime.snapshot().state.life;
+        if (finishing || (life != Life::Uninit && life != Life::Active && life != Life::Draining && life != Life::Suspended)) {
+            return fail(OD_BLOCKED, "vision controls unavailable after session close begins");
+        }
+        update.operation = operation;
+        pending_vision = update;
+        if (update.policy.request_suspend(life == Life::Active)) apply(ev::BeginSuspend{});
+        return flush_vision(out_ms, /*report_failure*/ false);
+    }
+
+    void vision_speaking(bool speaking) {
+        auto update = next_vision();
+        update.policy.set_speaking(speaking);
+        pending_vision = update;
     }
 
     void observe_kv(const std::optional<KvTelemetry>& kv) {
@@ -241,6 +295,7 @@ struct od_session {
                 backend->retire(retire->token);
             } else if (const auto* cancel = std::get_if<effects::CancelEpoch>(&effect)) {
                 backend->notify_cancel(cancel->new_epoch);
+                vision_speaking(false);
                 if (cancel->cause == ActionKind::UserInterrupt) backend->rollback_unheard(cancel->new_epoch);
                 revoke_credit();
                 std::erase_if(pending, [](const OwnedEvent& e) {
@@ -269,15 +324,7 @@ struct od_session {
         if (stage == Stage::Encode) {
             // poll_completion joined the worker and apply retired its token.
             // Publish the physical result before advance can dispatch another Encode.
-            if (const auto stride = std::exchange(pending_vision_stride, std::nullopt)) {
-                auto& change = emit(OD_VISION_STATE, state.epoch);
-                change.value.vision_transition_ms = 0;
-                change.value.fault = protect([&] {
-                    change.value.vision_transition_ms = time_transition([&] { return backend->set_vision_stride(*stride); });
-                    return OD_OK;
-                });
-                if (change.value.fault != OD_OK) change.text = last_error;
-            }
+            flush_vision();
             if (!backend->encoded()) return;
             const auto& enc = *backend->encoded();
             auto& trace = traces.at(id);
@@ -286,6 +333,10 @@ struct od_session {
             if (enc.ms_vpm && *enc.ms_vpm > 0) {
                 trace.metrics.present |= OD_METRIC_VPM;
                 trace.metrics.ms_vpm = *enc.ms_vpm;
+            }
+            if (const auto frame = backend->vision_frame(); frame != OD_VISION_FRAME_NONE) {
+                trace.metrics.present |= OD_METRIC_VISION_FRAME;
+                trace.metrics.vision_frame = frame;
             }
             return;
         }
@@ -320,6 +371,7 @@ struct od_session {
             kv_payload(decision.value, kv);
             decision.value.has_metrics = 1;
             decision.value.metrics = trace.metrics;
+            vision_speaking(completion.decision != Decision::Listen || backend->open_turn());
             if (completion.decision == Decision::Listen) traces.erase(id);
             return;
         }
@@ -374,6 +426,8 @@ struct od_session {
     // BeginRender and CommitRender remain separate owner transactions.
     bool advance() {
         if (!backend || quarantined) return false;
+        flush_vision();
+        if (!pending.empty()) return true;
         if (const auto done = backend->poll_completion()) {
             complete(*done);
             return true;
@@ -491,6 +545,7 @@ struct od_session {
                 const auto kv = backend->kv_status();
                 observe_kv(kv);
                 kv_payload(emit(OD_SESSION_READY, 1).value, kv);
+                if (next_vision().policy.request_suspend(true)) apply(ev::BeginSuspend{});
                 return OD_OK;
             }
             case OD_INTERRUPT:
@@ -516,6 +571,7 @@ struct od_session {
                 return OD_OK;
             case OD_RESUME:
                 if (state.life != Life::Suspended || finishing) break;
+                if (next_vision().policy.request_suspend(true)) return fail(OD_BLOCKED, "cannot resume at critical pressure");
                 apply(ev::Resume{});
                 kv_payload(emit(OD_RESUMED, state.epoch).value, maintain_kv());
                 return OD_OK;
@@ -541,6 +597,10 @@ od_bundle_options od_default_bundle_options_v2(void) {
 }
 od_session_options od_default_session_options_v2(void) {
     return {sizeof(od_session_options), nullptr, nullptr, 3, 0, 0, 1, 1.0f, 26, 0.8f, 0.8f, OD_VISION_AUDIO_ONLY, 3};
+}
+od_vision_policy od_default_vision_policy(void) {
+    constexpr VisionPolicyConfig defaults;
+    return {sizeof(od_vision_policy), defaults.auto_throttle_while_speaking, defaults.throttled_stride, defaults.idle_unload_units};
 }
 BundleOptionsV1 od_default_bundle_options(void) {
     return legacy_defaults<BundleOptionsV1>(od_default_bundle_options_v2());
@@ -615,8 +675,9 @@ od_status od_session_create(od_bundle* bundle, const od_session_options* options
         config.max_new_speak_tokens_per_chunk = opts.max_new_speak_tokens_per_chunk;
         config.llm_temperature = opts.llm_temperature;
         config.tts_temperature = opts.tts_temperature;
-        const auto stride = effective_stride(opts.vision_tier, opts.vision_stride);
-        try { *out = new od_session(bundle->weights, opts.session_id, config, opts.overlap_encode != 0, stride); }
+        VisionPolicy policy;
+        policy.request(static_cast<VisionTier>(opts.vision_tier), opts.vision_stride);
+        try { *out = new od_session(bundle->weights, opts.session_id, config, opts.overlap_encode != 0, policy); }
         catch (const std::invalid_argument&) { throw; }
         catch (const std::logic_error& e) { return fail(OD_BLOCKED, e.what()); }
         return OD_OK;
@@ -640,16 +701,31 @@ od_status od_session_set_listen_prob_scale(od_session* session, float scale) {
 od_status od_session_set_vision_tier(od_session* session, od_vision_tier tier, int32_t stride, double* out_transition_ms) {
     return owned(session, [&] {
         if (session->quarantined) return OD_QUARANTINED;
-        const auto effective = effective_stride(tier, stride);
-        if (!session->backend || session->finishing) return fail(OD_BLOCKED, "vision tier unavailable after session close begins");
-        if (session->backend->encode_pending()) {
-            session->pending_vision_stride = effective;
-            if (out_transition_ms) *out_transition_ms = 0;
-            return OD_AGAIN;
+        auto update = session->next_vision();
+        update.policy.request(static_cast<VisionTier>(tier), stride);
+        return session->execute([&] { return session->change_vision(update, "set_vision_tier", out_transition_ms); });
+    });
+}
+
+od_status od_session_set_vision_policy(od_session* session, const od_vision_policy* policy) {
+    return owned(session, [&] {
+        if (session->quarantined) return OD_QUARANTINED;
+        const auto opts = copy_options<sizeof(od_vision_policy)>(policy, od_default_vision_policy());
+        if (opts.auto_throttle_while_speaking != 0 && opts.auto_throttle_while_speaking != 1) {
+            return fail(OD_INVALID_ARGUMENT, "auto_throttle_while_speaking must be 0 or 1");
         }
-        const auto ms = time_transition([&] { return session->backend->set_vision_stride(effective); });
-        if (out_transition_ms) *out_transition_ms = ms;
-        return OD_OK;
+        auto update = session->next_vision();
+        update.policy.configure({opts.auto_throttle_while_speaking != 0, opts.throttled_stride, opts.idle_unload_units});
+        return session->execute([&] { return session->change_vision(update, "set_vision_policy"); });
+    });
+}
+
+od_status od_session_set_pressure(od_session* session, od_pressure_level level, double* out_transition_ms) {
+    return owned(session, [&] {
+        if (session->quarantined) return OD_QUARANTINED;
+        auto update = session->next_vision();
+        update.policy.set_pressure(static_cast<PressureLevel>(level));
+        return session->execute([&] { return session->change_vision(update, "set_pressure", out_transition_ms); });
     });
 }
 
@@ -658,9 +734,31 @@ od_status od_session_vision_state(const od_session* session, int32_t* out_loaded
         if (!out_loaded || !out_tier || !out_stride) return fail(OD_INVALID_ARGUMENT, "null vision output");
         if (session->quarantined) return OD_QUARANTINED;
         if (!session->backend) return fail(OD_BLOCKED, "no live session");
-        *out_stride = session->backend->vision_stride();
-        *out_tier = *out_stride == 0 ? OD_VISION_AUDIO_ONLY : *out_stride == 1 ? OD_VISION_FULL : OD_VISION_THROTTLED;
-        *out_loaded = session->backend->vision_loaded();
+        const auto snapshot = session->vision_snapshot();
+        *out_stride = snapshot.effective_stride;
+        *out_tier = snapshot.effective_tier;
+        *out_loaded = snapshot.loaded;
+        return OD_OK;
+    });
+}
+
+od_status od_session_vision_detail(const od_session* session, int32_t* out_loaded,
+                                   od_vision_tier* out_requested_tier, int32_t* out_requested_stride,
+                                   od_vision_tier* out_effective_tier, int32_t* out_effective_stride,
+                                   od_pressure_level* out_pressure, const char** out_reason) {
+    return owned(session, [&] {
+        if (!out_loaded || !out_requested_tier || !out_requested_stride || !out_effective_tier || !out_effective_stride ||
+            !out_pressure || !out_reason) return fail(OD_INVALID_ARGUMENT, "null vision detail output");
+        if (session->quarantined) return OD_QUARANTINED;
+        if (!session->backend) return fail(OD_BLOCKED, "no live session");
+        const auto snapshot = session->vision_snapshot();
+        *out_loaded = snapshot.loaded;
+        *out_requested_tier = snapshot.requested_tier;
+        *out_requested_stride = snapshot.requested_stride;
+        *out_effective_tier = snapshot.effective_tier;
+        *out_effective_stride = snapshot.effective_stride;
+        *out_pressure = snapshot.pressure;
+        *out_reason = snapshot.reason;
         return OD_OK;
     });
 }
@@ -691,6 +789,9 @@ od_status od_session_push_media(od_session* session, uint64_t seq, uint64_t epoc
             session->backend->capture(std::move(owned_pcm), {.force_listen = (flags & OD_FORCE_LISTEN) != 0}, std::move(owned_image));
             session->credit.reset();
             session->apply(ev::AdmitInput{});
+            auto update = session->next_vision();
+            update.policy.admit(image_size != 0, session->backend->vision_loaded());
+            session->pending_vision = update;
             if (!session->first_admitted_at) session->first_admitted_at = admitted_at;
             return OD_OK;
         });

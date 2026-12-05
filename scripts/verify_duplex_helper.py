@@ -122,6 +122,7 @@ class Helper:
             and e['metrics'].get('ms_llm_prefill', 0) > 0
             and e['metrics'].get('ms_llm_decode', 0) > 0
             and 'ms_vpm' not in e['metrics']
+            and 'vision_frame' not in e['metrics']
             and 'ms_tts' not in e['metrics']
             for e in decision_events
         ), 'invalid decision metrics payload')
@@ -134,7 +135,8 @@ class Helper:
             and e['metrics'].get('rtf', 0) > 0
             for e in unit_metrics_events
         ), 'missing speaking unit_metrics payload')
-        require(all('ms_vpm' not in e['metrics'] for e in unit_metrics_events), 'audio-only VPM metric')
+        require(all('ms_vpm' not in e['metrics'] and 'vision_frame' not in e['metrics'] for e in unit_metrics_events),
+                'unexpected vision telemetry on PCM-only input')
         require(any(e['nonzero'] for e in audio) and all(e['epoch'] == credit['epoch'] for e in audio), 'no fresh audible PCM')
         summary = closed['summary_metrics']
         require(summary['total_units'] == len(inputs) and all(

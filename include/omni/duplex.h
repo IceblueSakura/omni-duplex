@@ -45,6 +45,22 @@ typedef enum od_vision_tier {
     OD_VISION_AUDIO_ONLY = 0, OD_VISION_THROTTLED = 1, OD_VISION_FULL = 2
 } od_vision_tier;
 
+typedef enum od_pressure_level {
+    OD_PRESSURE_NOMINAL = 0, OD_PRESSURE_FAIR = 1, OD_PRESSURE_SERIOUS = 2, OD_PRESSURE_CRITICAL = 3
+} od_pressure_level;
+
+typedef enum od_vision_frame_status {
+    OD_VISION_FRAME_NONE = 0, OD_VISION_FRAME_ENCODED = 1,
+    OD_VISION_FRAME_SKIPPED_THROTTLED = 2, OD_VISION_FRAME_SKIPPED_AUDIO_ONLY = 3
+} od_vision_frame_status;
+
+typedef struct od_vision_policy {
+    size_t struct_size;
+    int32_t auto_throttle_while_speaking; /* 0 (default) or 1 */
+    int32_t throttled_stride;             /* 2..30, default 3 */
+    uint32_t idle_unload_units;           /* 0 disables idle unload */
+} od_vision_policy;
+
 typedef struct od_session_options {
     size_t struct_size;
     const char* session_id;    /* nonempty, at most 64 bytes */
@@ -82,13 +98,15 @@ enum od_metric_flags {
     OD_METRIC_T2W_VOCODER = 1u << 6,
     OD_METRIC_UNIT_WALL   = 1u << 7,
     OD_METRIC_PENDING     = 1u << 8,
-    OD_METRIC_RTF         = 1u << 9
+    OD_METRIC_RTF         = 1u << 9,
+    OD_METRIC_VISION_FRAME = 1u << 10
 };
 
 typedef struct od_unit_metrics {
     uint32_t present;
     double ms_apm, ms_vpm, ms_llm_prefill, ms_llm_decode, ms_tts, ms_t2w_mel, ms_t2w_vocoder, ms_unit_wall;
     int32_t pending_units;
+    int32_t vision_frame; /* od_vision_frame_status; uses existing ABI padding before rtf */
     double rtf;
 } od_unit_metrics;
 
@@ -124,6 +142,16 @@ typedef struct od_kv_telemetry {
     uint64_t rolled_back_units, rolled_back_tokens; /* affected units and removed assistant text tokens */
 } od_kv_telemetry;
 
+typedef struct od_vision_event {
+    double transition_ms; /* same offset as vision_transition_ms */
+    int32_t loaded;
+    od_vision_tier requested_tier, effective_tier;
+    int32_t requested_stride, effective_stride;
+    od_pressure_level pressure;
+    const char* reason;    /* static policy reason, even when text describes a failure */
+    const char* operation; /* command name, NULL for automatic policy changes */
+} od_vision_event;
+
 typedef struct od_event {
     od_event_kind kind;
     const char* session_id;
@@ -149,6 +177,7 @@ typedef struct od_event {
     union {
         od_session_summary summary;
         double vision_transition_ms; /* OD_VISION_STATE; 0 if no physical change */
+        od_vision_event vision;      /* OD_VISION_STATE snapshot at the barrier */
     };
 } od_event;
 
@@ -156,6 +185,7 @@ typedef struct od_event {
  * the library still exports the original symbols for existing binaries. */
 od_bundle_options od_default_bundle_options_v2(void);
 od_session_options od_default_session_options_v2(void);
+od_vision_policy od_default_vision_policy(void);
 #ifndef OMNI_DUPLEX_DEFINE_LEGACY_DEFAULTS
 static inline od_bundle_options od_default_bundle_options(void) { return od_default_bundle_options_v2(); }
 static inline od_session_options od_default_session_options(void) { return od_default_session_options_v2(); }
@@ -174,13 +204,23 @@ od_status od_session_create(od_bundle*, const od_session_options*, od_session** 
 od_status od_session_command(od_session*, od_command);
 od_status od_session_set_listen_prob_scale(od_session*, float scale);
 
-/* Sets effective policy and loads/unloads VPM. If Encode owns VPM, returns
+/* Sets requested tier/stride; adaptive rules may cap the effective tier.
+ * If Encode owns VPM, returns
  * OD_AGAIN (accepted, timing 0); the latest valid request wins and is applied
- * by poll at Encode retirement. OD_VISION_STATE reports its status, timing and
+ * by poll at Encode retirement. OD_VISION_STATE reports actual state, timing and
  * diagnostic text on failure. Until then, vision_state reports the old state.
  * Effective stride is 0 for audio-only, 1 for full; only throttled uses stride. */
 od_status od_session_set_vision_tier(od_session*, od_vision_tier tier, int32_t stride, double* out_transition_ms);
+od_status od_session_set_vision_policy(od_session*, const od_vision_policy*);
+/* Critical begins the normal suspend drain immediately, even if VPM unload
+ * is deferred. No pressure change ever resumes a suspended session. */
+od_status od_session_set_pressure(od_session*, od_pressure_level level, double* out_transition_ms);
 od_status od_session_vision_state(const od_session*, int32_t* out_loaded, od_vision_tier* out_tier, int32_t* out_stride);
+/* All outputs required. Reason points to static storage. */
+od_status od_session_vision_detail(const od_session*, int32_t* out_loaded,
+                                   od_vision_tier* out_requested_tier, int32_t* out_requested_stride,
+                                   od_vision_tier* out_effective_tier, int32_t* out_effective_stride,
+                                   od_pressure_level* out_pressure, const char** out_reason);
 
 /* Cumulative actually played mono frames for a live (unit_seq, epoch) from
  * OD_AUDIO_PCM. Equal updates are idempotent. Regressions, counts beyond

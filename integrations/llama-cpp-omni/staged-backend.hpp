@@ -2,6 +2,7 @@
 
 #include "engine.hpp"
 #include "omni/backend.hpp"
+#include "omni/duplex.h"
 
 #include <algorithm>
 #include <array>
@@ -46,8 +47,6 @@ public:
         // published only after the last successful physical transition.
         return encode_pending() ? vision_stride_ != 0 : session_.vision_loaded();
     }
-    int vision_stride() const { return vision_stride_; }
-
     bool open_turn() const { return session_.open_turn(epoch_); }
     std::optional<KvTelemetry> maintain_kv() { return session_.maintain_kv(); }
     std::optional<KvTelemetry> maintain_kv(std::optional<KvTelemetry>* before_slide) {
@@ -86,8 +85,11 @@ public:
                 return SubmitStatus::CapacityExceeded;
             }
             std::vector<std::uint8_t> image;
-            if (select_image(!capture_image_.empty())) image.swap(capture_image_);
-            else if (!capture_image_.empty()) capture_image_ = std::vector<std::uint8_t>{};
+            const bool supplied = !capture_image_.empty();
+            if (select_image(supplied)) image.swap(capture_image_);
+            else if (supplied) capture_image_ = std::vector<std::uint8_t>{};
+            vision_frame_ = !supplied ? OD_VISION_FRAME_NONE : !image.empty() ? OD_VISION_FRAME_ENCODED
+                : vision_stride_ == 0 ? OD_VISION_FRAME_SKIPPED_AUDIO_ONLY : OD_VISION_FRAME_SKIPPED_THROTTLED;
             line.work = std::async(std::launch::async, [this, job, image = std::move(image)]() -> Payload {
                 // APM is input state: it neither reads nor switches the acoustic epoch.
                 return inputs_.empty() ? session_.encode(capture_, image) : session_.encode(inputs_[job.id - 1]);
@@ -167,6 +169,7 @@ public:
     }
 
     const std::optional<Encoded>& encoded() const { return encoded_; }
+    od_vision_frame_status vision_frame() const { return vision_frame_; }
     const Payload& payload() const { return payload_; }
     void clear() { payload_.emplace<std::monostate>(); }
 
@@ -191,6 +194,7 @@ private:
     bool streaming_;
     bool overlap_encode_;
     int vision_stride_;
+    od_vision_frame_status vision_frame_ = OD_VISION_FRAME_NONE;
     std::optional<int> vision_phase_;
     bool force_listen_ = false;
     float listen_prob_scale_ = 1.0f;

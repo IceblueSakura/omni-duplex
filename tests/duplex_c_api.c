@@ -9,6 +9,13 @@
 #include <string.h>
 #include <time.h>
 
+/* F1-1a clients pass an od_event allocated at the old size to od_session_poll.
+ * Check that the new frame status occupies padding rather than shifting it. */
+struct legacy_metrics { uint32_t present; double stages[8]; int32_t pending_units; double rtf; };
+_Static_assert(sizeof(od_unit_metrics) == sizeof(struct legacy_metrics), "od_unit_metrics ABI size");
+_Static_assert(offsetof(od_unit_metrics, rtf) == offsetof(struct legacy_metrics, rtf), "rtf ABI offset");
+_Static_assert(offsetof(od_event, vision) == offsetof(od_event, summary), "OD_VISION_STATE/OD_CLOSED union ABI");
+
 #define CHECK(condition) do { if (!(condition)) { \
     fprintf(stderr, "%s:%d: %s (%s)\n", __FILE__, __LINE__, #condition, od_last_error()); exit(1); \
 } } while (0)
@@ -36,7 +43,7 @@ typedef struct output {
     uint64_t by_decision[3], kv_peak;
     char text[8192];
     size_t text_size;
-    int nonzero, prefetches, saw_t2w_metrics;
+    int nonzero, prefetches, saw_t2w_metrics, attached_first;
 } output;
 
 static void read_unit(const char* path, unit samples) {
@@ -63,6 +70,12 @@ static od_event receive(od_session* session, od_event_kind target, output* seen)
                 CHECK(event.decision >= OD_LISTEN && event.decision <= OD_LISTEN_WITH_TAIL);
                 ++seen->by_decision[event.decision];
                 CHECK((event.metrics.present & req) == req);
+                if (seen->attached_first && event.unit_seq == 1) {
+                    CHECK((event.metrics.present & OD_METRIC_VISION_FRAME) &&
+                          event.metrics.vision_frame == OD_VISION_FRAME_SKIPPED_AUDIO_ONLY);
+                } else {
+                    CHECK(!(event.metrics.present & OD_METRIC_VISION_FRAME));
+                }
                 CHECK(!(event.metrics.present & (OD_METRIC_VPM | OD_METRIC_TTS)));
                 CHECK(event.metrics.ms_apm > 0.0 && event.metrics.ms_llm_prefill > 0.0 && event.metrics.ms_llm_decode > 0.0);
                 CHECK(event.text_size + 1 < sizeof seen->text - seen->text_size);
@@ -101,7 +114,7 @@ static od_event receive(od_session* session, od_event_kind target, output* seen)
 }
 
 static output converse(od_session* session, unit* samples, size_t count, int pause) {
-    output result = {0};
+    output result = {.attached_first = 1};
     CHECK(od_session_command(session, OD_START) == OD_OK);
     const od_event ready = receive(session, OD_SESSION_READY, &result);
     CHECK(ready.has_kv && ready.kv.used == ready.kv.system_preserved && ready.kv.used > 0);
@@ -255,6 +268,41 @@ static od_kv_telemetry verify_replay(od_bundle* bundle, unit* samples, enum play
     return after;
 }
 
+static void verify_critical_pressure(od_bundle* bundle, unit samples) {
+    od_session_options options = od_default_session_options();
+    options.session_id = "critical-encode";
+    od_session* session = NULL;
+    CHECK(od_session_create(bundle, &options, &session) == OD_OK);
+    od_vision_policy policy = od_default_vision_policy();
+    CHECK(policy.struct_size == sizeof policy && policy.auto_throttle_while_speaking == 0 &&
+          policy.throttled_stride == 3 && policy.idle_unload_units == 0);
+    policy.struct_size = 0;
+    CHECK(od_session_set_vision_policy(session, &policy) == OD_INVALID_ARGUMENT);
+    CHECK(od_session_command(session, OD_START) == OD_OK);
+    od_event credit = receive(session, OD_INPUT_CREDIT, NULL);
+    CHECK(od_session_push(session, credit.unit_seq, credit.epoch, samples, OD_PCM_INPUT_FRAMES, OD_FORCE_LISTEN) == OD_OK);
+    CHECK(receive(session, OD_STAGE, NULL).stage == OD_ENCODE);
+    double ms = -1;
+    CHECK(od_session_set_pressure(session, OD_PRESSURE_CRITICAL, &ms) == OD_AGAIN && ms == 0);
+    od_event applied = receive(session, OD_VISION_STATE, NULL);
+    CHECK(applied.fault == OD_OK && applied.vision.pressure == OD_PRESSURE_CRITICAL && !applied.vision.loaded);
+    CHECK(!strcmp(applied.vision.reason, "pressure_critical"));
+    od_event paused = receive(session, OD_SUSPENDED, NULL);
+    CHECK(paused.epoch == credit.epoch + 1);
+    CHECK(od_session_command(session, OD_RESUME) == OD_BLOCKED);
+    CHECK(od_session_set_pressure(session, OD_PRESSURE_NOMINAL, &ms) == OD_OK && ms == 0);
+    CHECK(receive(session, OD_VISION_STATE, NULL).vision.pressure == OD_PRESSURE_NOMINAL);
+    CHECK(od_session_poll(session, &applied) == OD_AGAIN);
+    CHECK(od_session_command(session, OD_RESUME) == OD_OK);
+    CHECK(receive(session, OD_RESUMED, NULL).epoch == paused.epoch);
+    credit = receive(session, OD_INPUT_CREDIT, NULL);
+    CHECK(credit.epoch == paused.epoch && credit.unit_seq == 2);
+    CHECK(od_session_command(session, OD_FINISH) == OD_OK);
+    CHECK(receive(session, OD_CLOSED, NULL).committed == 1);
+    CHECK(od_session_destroy(session) == OD_OK);
+    puts("PASS C ABI: critical deferred at in-flight Encode, nominal stayed suspended, explicit resume only");
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "--help")) {
         puts("Usage: omni_c_api_probe /absolute/model.gguf /absolute/reference.wav UNIT.pcm UNIT.pcm [UNIT.pcm ...]\n"
@@ -367,6 +415,7 @@ int main(int argc, char** argv) {
     CHECK(partial.rolled_back_tokens == unheard.rolled_back_tokens - unheard.rolled_back_tokens / 2);
     (void)verify_replay(bundle, samples, FULL);
     (void)verify_replay(bundle, samples, WRITER_ACTIVE);
+    verify_critical_pressure(bundle, samples[0]);
     CHECK(od_bundle_destroy(bundle) == OD_OK);
     free(samples);
     return 0;

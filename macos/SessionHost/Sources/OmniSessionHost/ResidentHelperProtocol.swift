@@ -8,6 +8,86 @@ extension ResidentHelperHost {
         case full
     }
 
+    public enum PressureLevel: String, Sendable, Equatable {
+        case nominal, fair, serious, critical
+    }
+
+    public enum VisionFrameStatus: String, Sendable, Equatable {
+        case encoded
+        case skippedThrottled = "skipped_throttled"
+        case skippedAudioOnly = "skipped_audio_only"
+    }
+
+    public enum VisionReason: String, Sendable, Equatable {
+        case user
+        case speakThrottle = "speak_throttle", speakRestore = "speak_restore"
+        case idleUnload = "idle_unload", idleReload = "idle_reload"
+        case pressureFair = "pressure_fair", pressureSerious = "pressure_serious"
+        case pressureCritical = "pressure_critical", pressureRecover = "pressure_recover"
+    }
+
+    public struct VisionPolicy: Sendable, Equatable {
+        public var autoThrottleWhileSpeaking: Bool
+        public var throttledStride: Int
+        public var idleUnloadUnits: UInt32
+
+        public init(autoThrottleWhileSpeaking: Bool = false, throttledStride: Int = 3, idleUnloadUnits: UInt32 = 0) {
+            self.autoThrottleWhileSpeaking = autoThrottleWhileSpeaking
+            self.throttledStride = throttledStride
+            self.idleUnloadUnits = idleUnloadUnits
+        }
+    }
+
+    public struct VisionDetail: Sendable, Equatable {
+        public let visionLoaded: Bool
+        public let effectiveTier: VisionTier
+        public let effectiveStride: Int
+        // Absent on F1-1a Helpers; do not infer user intent from the effective tier.
+        public let requestedTier: VisionTier?
+        public let requestedStride: Int?
+        public let pressure: PressureLevel?
+        public let reason: VisionReason?
+        public let pending: Bool
+
+        public static func parse(_ fields: [String: Any]) -> Self? {
+            guard jsonInt(fields["v"]) == 1, let kind = fields["event"] as? String,
+                  kind == "vision_state" || kind == "status",
+                  let loaded = jsonBool(fields["vision_loaded"]),
+                  let tier = (fields["effective_tier"] ?? fields["tier"] ?? fields["vision_tier"]) as? String,
+                  let effectiveTier = VisionTier(rawValue: tier),
+                  let stride = jsonInt(fields["stride"] ?? fields["vision_stride"]) else { return nil }
+            return Self(visionLoaded: loaded, effectiveTier: effectiveTier, effectiveStride: stride,
+                        requestedTier: (fields["requested_tier"] as? String).flatMap(VisionTier.init(rawValue:)),
+                        requestedStride: jsonInt(fields["requested_stride"]),
+                        pressure: (fields["pressure"] as? String).flatMap(PressureLevel.init(rawValue:)),
+                        reason: (fields["reason"] as? String).flatMap(VisionReason.init(rawValue:)),
+                        pending: jsonBool(fields["pending"]) ?? false)
+        }
+    }
+
+    /// A per-unit UI projection, not a capture controller. Pass only frame
+    /// telemetry for the current unit, generation and epoch; nil until known.
+    public struct L1VisionIndicator: Sendable, Equatable {
+        public let isPreviewActive: Bool
+        public let isModelSeeingFrames: Bool
+        public let effectiveTier: VisionTier
+        public let requestedTier: VisionTier?
+        public let visionLoaded: Bool
+        public let pressure: PressureLevel?
+        public let reason: VisionReason?
+
+        public init(isPreviewActive: Bool, isSessionActive: Bool, vision: VisionDetail, frameStatus: VisionFrameStatus?) {
+            self.isPreviewActive = isPreviewActive
+            self.isModelSeeingFrames = isSessionActive && vision.visionLoaded && vision.effectiveTier != .audioOnly
+                && frameStatus == .encoded
+            self.effectiveTier = vision.effectiveTier
+            self.requestedTier = vision.requestedTier
+            self.visionLoaded = vision.visionLoaded
+            self.pressure = vision.pressure
+            self.reason = vision.reason
+        }
+    }
+
     public struct BundleLoadOptions: Sendable, Equatable {
         public var nCtx: Int32?
         public var nGpuLayers: Int32?
@@ -117,6 +197,7 @@ extension ResidentHelperHost {
         public let msUnitWall: Double?
         public let pendingUnits: Int?
         public let rtf: Double?
+        public let visionFrame: VisionFrameStatus?
 
         public init(
             msApm: Double? = nil,
@@ -128,7 +209,8 @@ extension ResidentHelperHost {
             msT2wVocoder: Double? = nil,
             msUnitWall: Double? = nil,
             pendingUnits: Int? = nil,
-            rtf: Double? = nil
+            rtf: Double? = nil,
+            visionFrame: VisionFrameStatus? = nil
         ) {
             self.msApm = msApm
             self.msVpm = msVpm
@@ -140,6 +222,7 @@ extension ResidentHelperHost {
             self.msUnitWall = msUnitWall
             self.pendingUnits = pendingUnits
             self.rtf = rtf
+            self.visionFrame = visionFrame
         }
     }
 
@@ -386,6 +469,15 @@ extension ResidentHelperHost {
         try send("set_vision_tier", fields: fields)
     }
 
+    public func setVisionPolicy(_ policy: VisionPolicy) throws {
+        try send("set_vision_policy", fields: ["auto_throttle_while_speaking": policy.autoThrottleWhileSpeaking,
+                                               "throttled_stride": policy.throttledStride,
+                                               "idle_unload_units": policy.idleUnloadUnits])
+    }
+    public func setPressure(_ level: PressureLevel) throws {
+        try send("set_pressure", fields: ["level": level.rawValue])
+    }
+
     public func createSession(_ options: SessionOptions) throws {
         var fields: [String: Any] = ["session_id": options.sessionId]
         if let v = options.systemPrompt { fields["system_prompt"] = v }
@@ -423,6 +515,12 @@ extension ResidentHelperHost.Event {
     public var decodedControl: ResidentHelperHost.ControlEvent? {
         guard case .control(let fields) = self else { return nil }
         return ResidentHelperHost.ControlEvent.parse(fields)
+    }
+
+    /// Extended typed vision telemetry, without changing the existing ControlEvent case shapes.
+    public var visionDetail: ResidentHelperHost.VisionDetail? {
+        guard case .control(let fields) = self else { return nil }
+        return ResidentHelperHost.VisionDetail.parse(fields)
     }
 
     /// A consistent KV checkpoint, when present (including a quiescent interrupt).
@@ -488,7 +586,8 @@ private func parseMetrics(_ value: Any?) -> ResidentHelperHost.UnitMetrics? {
         msT2wVocoder: jsonDouble(dict["ms_t2w_vocoder"]),
         msUnitWall: jsonDouble(dict["ms_unit_wall"]),
         pendingUnits: jsonInt(dict["pending_units"]),
-        rtf: jsonDouble(dict["rtf"])
+        rtf: jsonDouble(dict["rtf"]),
+        visionFrame: (dict["vision_frame"] as? String).flatMap(ResidentHelperHost.VisionFrameStatus.init(rawValue:))
     )
 }
 
