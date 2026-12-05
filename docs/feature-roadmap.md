@@ -1,12 +1,12 @@
 # Omni 全功能补齐清单（第一阶段）
 
-> **执行顺序声明**：本项目采用**先补齐功能、再继续深化性能与内存优化**的推进策略。本文档汇总基于基线提交 `f184984` 的全部功能性缺口，作为当前优先执行清单；待核心功能形态闭环后，再转入 [性能与内存优化清单](performance-roadmap.md) 开展系统性加速与内存压测（若 M2 视觉因内存触顶受阻，可按依赖前置抽调其中的子模块离线量化）。
+> **执行顺序声明**：本项目采用**先补齐功能、再继续深化性能与内存优化**的推进策略。当前 `omni-duplex` 仓库内的 P0 项（`F0-2`、`F0-3`）均已闭环；下一优先目标为 **`F1-1a`（实时视觉推流 + VPM 按需加载/卸载 + 最小分级可行性验证）**，先用最小可控分级摸清本机视觉推理、内存涨落与卸载边界，再基于实测结果细化产品级策略，并在核心功能落稳后转入 [性能与内存优化清单](performance-roadmap.md)（若视觉内存受阻，可按需前置抽调其中的 `P1-1` 离线量化）。
 
 ---
 
 ## 1. 基线与参照依据
 
-- **当前仓库基线（`f184984`）**：已落地 `omni::Runtime` 单控制线程状态机与 11 场景 TLC 严格重放、内存级 C11 接口（[duplex.h](../include/omni/duplex.h)）、Apple Silicon 纯音频全双工流水线（APM KV 快照 + LLM Prefix Cache + Token2Mel FP16 + HiFi-GAN AMX/BLAS）、沙盒常驻 `omni-duplex-helper`、强类型 Swift 宿主接口 [ResidentHelperProtocol.swift](../macos/SessionHost/Sources/OmniSessionHost/ResidentHelperProtocol.swift)，以及逐单元 7 阶段耗时遥测 `OD_UNIT_METRICS` / `unit_metrics`（已在 10 分钟 610 单元实时节拍与 `~3.61–3.66 GiB` 稳态内存下验证通过）。
+- **当前仓库基线（`F0-2` + `F0-3` 落地后）**：已落地 `omni::Runtime` 单控制线程状态机与 11 场景 TLC 严格重放、内存级 C11 接口（[duplex.h](../include/omni/duplex.h)）、Apple Silicon 纯音频全双工流水线（APM KV 快照 + LLM Prefix Cache + Token2Mel FP16 + HiFi-GAN AMX/BLAS）、沙盒常驻 `omni-duplex-helper`、强类型 Swift 宿主接口 [ResidentHelperProtocol.swift](../macos/SessionHost/Sources/OmniSessionHost/ResidentHelperProtocol.swift)、全量可观测遥测（逐单元 7 阶段 `OD_UNIT_METRICS`、`closed.summary_metrics`、动态 `footprint_bytes` / `get_status`、6 阶段 `bundle_loading`），以及 [KvInterleave.tla](../formal/specs/KvInterleave.tla) 因果打断回滚与 `ack_playback`（已在 10 分钟 610 单元实时节拍、`~3.61–3.66 GiB` 稳态内存及 18 项 TLA+ 模型/变异校验下验证通过）。
 - **对照权威基线**：
   - 冻结核准需求与 M1–M3 里程碑：[需求与会话契约](requirements-and-duplex-session.md)
   - 常驻 Helper 协议边界：[常驻 Helper 与内存帧协议](helper-protocol.md)
@@ -17,11 +17,11 @@
 
 ## 2. 当前能力 vs Omni 全功能差距总览
 
-| 维度 | 当前已具备（`f184984`） | 距离完整 MiniCPM-o 4.5 / Omni 的核心缺口 |
+| 维度 | 当前已具备（`F0-2` + `F0-3` 后） | 距离完整 MiniCPM-o 4.5 / Omni 的核心缺口 |
 | :--- | :--- | :--- |
-| **多模态视觉与混合输入** | 仅调试 CLI（[run.cpp](../integrations/llama-cpp-omni/run.cpp) `--image`）支持单切片 PNG 预览，且与 `--overlap-encode` 互斥 | 1. [duplex-api.cpp](../integrations/llama-cpp-omni/duplex-api.cpp) `od_bundle_open` 硬编码 `vision = false`；<br>2. `od_session_push` 与 Helper 二进制帧 `kind=2` 尚未接通 `optional_image_bytes`；<br>3. [engine.cpp](../integrations/llama-cpp-omni/engine.cpp) 硬编码 `vision_set_max_slice_nums(..., 1)`，缺少高清多切片；<br>4. 缺少 VPM 按需加载/卸载与 4 级温控电量降级阶梯；<br>5. 双工会话内尚不支持实时用户文本注入（上游 `omni_embeds.user_text`）。 |
+| **多模态视觉与混合输入** | 仅调试 CLI（[run.cpp](../integrations/llama-cpp-omni/run.cpp) `--image`）支持单切片 PNG 预览，且与 `--overlap-encode` 互斥 | 1. [duplex-api.cpp](../integrations/llama-cpp-omni/duplex-api.cpp) `od_bundle_open` 硬编码 `vision = false`；<br>2. `od_session_push` 与 Helper 二进制帧 `kind=2` 尚未接通 `optional_image_bytes`；<br>3. 缺少运行期 VPM 按需加载/卸载与最小可行降级/帧率分级控制；<br>4. [engine.cpp](../integrations/llama-cpp-omni/engine.cpp) 硬编码 `vision_set_max_slice_nums(..., 1)`，缺少高清多切片；<br>5. 双工会话内尚不支持实时用户文本注入（上游 `omni_embeds.user_text`）。 |
 | **音色克隆与非双工模式** | 加载 `ModelBundle` 时绑定单一参考音频与 `<token2wav_model_dir>/prompt_cache.gguf`（[engine.cpp](../integrations/llama-cpp-omni/engine.cpp)） | 1. 无法在会话间或运行期动态切换说话人音色，也无法对任意参考音频即时生成语音克隆缓存（上游 `Token2Mel::start_stream_with_prompt`）；<br>2. 缺少同权重底座下的单工多轮（`TurnBasedSession`）文字、单图/多图、视频问答、音频转写（ASR）、`regenerate` / `continue` 等非双工模式。 |
-| **全双工语义与遥测闭环** | 手动 `OD_INTERRUPT`、`OD_FORCE_LISTEN_ON/OFF`、客户端 VAD 占位接口、`Suspend/Resume` 状态机及逐单元 `unit_metrics` | 1. C++ 引擎尚未落地 [KvInterleave.tla](../formal/specs/KvInterleave.tla)：`interrupt` 仅递增 `epoch` 并丢弃未播 PCM，未按 `ack_playback` 裁剪未听助手 KV（`kv_revision`）并重放穿插用户输入；<br>2. 缺少客户端自动语音打断（VAD / barge-in）；<br>3. `closed` 缺少 `summary_metrics`，`helper_footprint_bytes` 仅在 `bundle_ready` 上报一次，`bundle_loading` 缺少真实阶段进度；<br>4. App 侧 M1 门禁 4–6（`VoiceProcessingIO` 外放 AEC、`L1–L5`、20 分钟音频长稳、双轨导出 `I9` 与临时对话 `I5`）仍待 `minicpm-design` 完成联调闭环。 |
+| **全双工语义与遥测闭环** | 手动 `OD_INTERRUPT`、`OD_FORCE_LISTEN_ON/OFF`、`Suspend/Resume`、`ack_playback` + [KvInterleave.tla](../formal/specs/KvInterleave.tla) 因果回滚、逐单元 `unit_metrics`、`closed.summary_metrics`、动态 `footprint_bytes`、`get_status` 与 6 阶段 `bundle_loading` | 1. 缺少客户端自动语音打断（VAD / barge-in）；<br>2. App 侧 M1 门禁 4–6（`VoiceProcessingIO` 外放 AEC、`L1–L5`、20 分钟音频长稳、双轨导出 `I9` 与临时对话 `I5`）仍待 `minicpm-design` 完成联调闭环。 |
 | **架构收敛与跨平台** | Mac 沙盒常驻 Helper + C11 内存 ABI 可独立运行并产出 Swift Package | 1. P0 过渡入口（`run.cpp --session` / [SessionSupervisor.swift](../macos/SessionHost/Sources/OmniSessionHost/SessionSupervisor.swift)）与 M1 常驻接口并存；<br>2. 仍通过 CMake overlay 耦合固定上游提交 `7bee433`（Layer 1 解耦），未进入可替换算子层（Layer 2/3）；<br>3. iOS 进程内构建与 8 GiB 机型 Jetsam 预算尚未真机验证。 |
 
 ---
@@ -39,7 +39,7 @@
   3. 验证 ≥ 20 分钟持续音频双工长会话稳态与双轨时间轴录制（`I9`）及临时对话零残留审计（`I5`）（门 3、门 5）。
 - **验收标准**：[requirements-and-duplex-session.md](requirements-and-duplex-session.md#61-m1macos-全双工纯语音完整闭环当前首要目标) 中 M1 门 1–6 在签名沙盒 `.app` 下全部实测通过。
 
-#### `F0-2`：在 C++ 引擎与 Helper 协议中落地 `KvInterleave.tla`
+#### `F0-2`（已完成）：在 C++ 引擎与 Helper 协议中落地 `KvInterleave.tla`
 - **目标**：补全全双工打断后的因果上下文一致性，避免模型以为“自己已经说完了未播出的句子”。
 - **涉及模块**：[duplex.h](../include/omni/duplex.h)、[duplex-api.cpp](../integrations/llama-cpp-omni/duplex-api.cpp)、[engine.cpp](../integrations/llama-cpp-omni/engine.cpp)、[main.cpp](../macos/Helper/main.cpp)、[ResidentHelperProtocol.swift](../macos/SessionHost/Sources/OmniSessionHost/ResidentHelperProtocol.swift)、[KvInterleave.tla](../formal/specs/KvInterleave.tla)。
 - **核心交付**：
@@ -50,7 +50,7 @@
 - **验收标准**：打断测试中模型不再续接或引用“被截断且用户未听见”的半句内容；100% 轨迹通过 `KvInterleave.tla` 模型检查重放。
 - **与性能衔接**：KV 裁剪与重放引入的额外 Prefill/回退代价，后续通过 `OD_UNIT_METRICS` 中的 `llm_prefill_ms` 监控。
 
-#### `F0-3`：补全生命周期汇总与资源真实遥测
+#### `F0-3`（已完成）：补全生命周期汇总与资源真实遥测
 - **目标**：消除会话级可观测性盲区，满足长会话诊断与 M1 门 6 真实性要求。
 - **涉及模块**：[duplex.h](../include/omni/duplex.h)、[duplex-api.cpp](../integrations/llama-cpp-omni/duplex-api.cpp)、[main.cpp](../macos/Helper/main.cpp)、[helper-protocol.md](helper-protocol.md)。
 - **核心交付**：
@@ -63,15 +63,23 @@
 
 ### P1：补齐 M2 / M3 Omni 核心多模态、音色与交互能力
 
-#### `F1-1`：实时视觉推流与 VPM 按需生命周期 / 4 级温控降级
-- **目标**：在常驻内存双工会话中正式启用实时看画面能力（覆盖“随话附一帧”与 `1 fps` 摄像头 / 屏幕共享）。
-- **涉及模块**：[duplex.h](../include/omni/duplex.h)、[duplex-api.cpp](../integrations/llama-cpp-omni/duplex-api.cpp)、[engine.cpp](../integrations/llama-cpp-omni/engine.cpp)、[main.cpp](../macos/Helper/main.cpp)、[ResidentHelperHost.swift](../macos/SessionHost/Sources/OmniSessionHost/ResidentHelperHost.swift)。
+#### `F1-1a`（当前优先）：实时视觉推流 + VPM 按需加载/卸载 + 最小分级可行性验证
+- **目标**：先不强求一次性覆盖全部温控/电量产品策略与屏幕共享细节，而是快速打通内存级视觉推流、VPM 运行期动态加载/卸载与最小可行分级控制面，实测 Apple Silicon 上视觉编码延迟、内存涨落、卸载回收效果及 1 fps / 降频节拍极限，为后续产品细化提供真实数据依据。
+- **涉及模块**：[duplex.h](../include/omni/duplex.h)、[duplex-api.cpp](../integrations/llama-cpp-omni/duplex-api.cpp)、[engine.cpp](../integrations/llama-cpp-omni/engine.cpp)、[staged-kernels.inc](../integrations/llama-cpp-omni/staged-kernels.inc)、[main.cpp](../macos/Helper/main.cpp)、[ResidentHelperHost.swift](../macos/SessionHost/Sources/OmniSessionHost/ResidentHelperHost.swift)、[ResidentHelperProtocol.swift](../macos/SessionHost/Sources/OmniSessionHost/ResidentHelperProtocol.swift)。
 - **核心交付**：
-  1. 解除 `od_bundle_open` 中 `vision = false` 硬编码，支持通过配置按需启用视觉编码器（VPM），并在纯音频模式关闭摄像头超过闲置阈值时卸载释放 VPM 内存、重开时按需加载。
-  2. 打通 `od_session_push` 与 Helper 二进制帧 `kind=2` 的 `optional_image_bytes` 负荷，并将 VPM 编码耗时真实写入 `UnitMetrics.vpmEncodeMs`。
-  3. 接入 4 档热/电量/实时性降级阶梯：`1 fps -> 1 帧/3s -> 仅音频（Audio-Only） -> Suspend`，并在 `runtime_params` / 控制事件中向 UI 明确暴露当前实际送入帧率边界（`L1`）。
-- **验收标准**：带图像帧推流的内存会话可正确描述实时画面变化；开关摄像头与降级切换过程不阻塞音频节拍、VPM 卸载后 `helper_footprint_bytes` 明显回落。
-- **与性能衔接**：由于当前 F16 视觉权重会使总占用升至 `~4.88 GiB`，若 16 GiB 机型内存余量紧张，需前置结合性能优化清单 `P1-1`（权重离线量化）与 `P1-2`（解除 `--overlap-encode` 与视觉互斥）。
+  1. **内存级视觉推流**：新增 `od_session_push_media`（保持既有 `od_session_push` 零破坏兼容），扩展 Helper 二进制帧 `kind=2` 尾部可选 `image_bytes`（JPEG/PNG 内存字节，无需落盘）与 Swift `pushPCM(_:imageBytes:)`，并通过内存 `vision_image_load_from_bytes` + `encode_image_with_vision_chunks`（1-slice overview）写入 `Encoded.overview` 与真实 `OD_METRIC_VPM`（`ms_vpm`）。
+  2. **VPM 动态按需加载与卸载**：`od_bundle_open` 默认保持纯音频（不强制常驻 1.1 GiB VPM）；提供安全屏障保护的按需加载/卸载接口（Bundle 空闲态或会话中 `Encode` 空闲边界均可执行，卸载不销毁 LLM KV 与音频会话），经 `status` / `vision_state` 实时上报 `vision_loaded` 与 `footprint_bytes`。
+  3. **最小可行分级控制（先验证能力边界）**：提供显式可控的 3 档视觉模式（配合既有 `suspend` 形成 4 档验证阶梯）：
+     - `full`（1 fps，每单元编码图像帧）；
+     - `throttled`（按步长抽帧，默认每 3 单元编码 1 帧，跳过单元不伪造 `ms_vpm`）；
+     - `audio_only`（忽略/丢弃图像帧并在安全边界立即卸载 VPM 回收内存，保留音频会话继续运行）。
+  4. **实测可行性探针**：基于上游 `duplex_omni_test_case` 真实音视频样本，实测 VPM 加载/卸载耗时与 `phys_footprint` 变化、`full` vs `throttled` vs `audio_only` 各阶段 `unit_metrics`（含与 `overlap_encode`、`KvInterleave` 回滚共存表现）。
+- **验收标准**：实机跑通“纯音频加载 → 按需加载 VPM → `full` 视觉推流 → 降档 `throttled` → 降档 `audio_only` 卸载 VPM 回收内存 → 保留上下文继续音频对话”全链路，并产出实测数据基线。
+
+#### `F1-1b`（后续细化）：产品级温控/电量自动降载、屏幕共享与 `L1` 边界
+- **目标**：基于 `F1-1a` 实测极限，完善面向终端用户的自动策略与系统采集接入。
+- **核心交付**：接入真实热状态/电量/延迟自适应降级触发器、闲置超时自动卸载 VPM、macOS `ScreenCaptureKit` 屏幕共享采集，以及 UI 层区分取景预览与实际送入模型的 `L1` 指示边界。
+- **与性能衔接**：如 `F1-1a` 实测显示 F16 VPM 内存或耗时触顶，优先联动 [性能与内存优化清单](performance-roadmap.md) 中的 `P1-1`（离线量化）与 `P1-2`（视觉与异步流水重叠）。
 
 #### `F1-2`：动态参考音色切换与任意参考音频即时音色克隆
 - **目标**：支持产品层多音色切换与用户自定义声音克隆，不再受限于构建期预烘焙的单一 `prompt_cache.gguf`。
@@ -129,12 +137,13 @@
 | 状态 | 编号 | 优先级 | 功能项 | 关键前置依赖 |
 | :---: | :---: | :---: | :--- | :--- |
 | [ ] | `F0-1` | **P0** | `minicpm-design` 接入强类型 Swift API 并闭环 M1 门 4–6 | 基线 `f184984`（已就绪） |
-| [ ] | `F0-2` | **P0** | C++ 引擎与 Helper 协议落地 `KvInterleave.tla`（`ack_playback` + KV 回滚） | 无（可与 `F0-1` 并行） |
+| [x] | `F0-2` | **P0** | C++ 引擎与 Helper 协议落地 `KvInterleave.tla`（`ack_playback` + KV 回滚） | 无（已完成并复验） |
 | [x] | `F0-3` | **P0** | 补全 `closed.summary_metrics`、动态 `helper_footprint_bytes` 与加载进度 | 无（已完成并复验） |
-| [ ] | `F1-1` | **P1** | 实时视觉推流（`kind=2` / `optional_image_bytes`）+ VPM 按需与 4 级降级 | `F0-1`（内存紧时联动性能 `P1-1`） |
+| [ ] | `F1-1a` | **P1（当前优先）** | 实时视觉推流（`kind=2` 内存图像）+ VPM 按需加载/卸载 + 最小分级可行性验证 | 无（已就绪，立即可验证极限） |
+| [ ] | `F1-1b` | **P1** | 产品级自动温控/电量降载策略、`ScreenCaptureKit` 与 `L1` 边界细化 | `F1-1a` 实测结果、`F0-1` |
 | [ ] | `F1-2` | **P1** | 动态音色切换与任意参考音频即时音色克隆（解除 `prompt_cache.gguf` 强绑定） | 无 |
-| [ ] | `F1-3` | **P1** | 高清多切片视觉、双工文本注入 `user_text` 与自动 VAD/Barge-in | `F0-2`（自动打断依赖 KV 回滚）、`F1-1` |
-| [ ] | `F1-4` | **P1** | 同 `ModelBundle` 扩展 `TurnBasedSession` 单工图文/文本/ASR 模式 | `F0-1`、`F1-1` |
+| [ ] | `F1-3` | **P1** | 高清多切片视觉、双工文本注入 `user_text` 与自动 VAD/Barge-in | `F0-2`（已完成）、`F1-1a` |
+| [ ] | `F1-4` | **P1** | 同 `ModelBundle` 扩展 `TurnBasedSession` 单工图文/文本/ASR 模式 | `F0-1`、`F1-1a` |
 | [ ] | `F2-1` | **P2** | 退役旧 `--session` / `SessionSupervisor` 双轨过渡代码 | `F0-1` 在 `minicpm-design` 稳态上线 |
 | [ ] | `F2-2` | **P2** | `libomni_duplex` iOS 进程内构建与 8 GiB 真机内存验证 | 性能优化 `P1-1`（权重定量） |
 | [ ] | `F2-3` | **P2** | 演进脱离 `llama.cpp-omni` CMake overlay（Layer 2/3 解耦） | `F1-1`–`F1-4` 核心接口定型 |
